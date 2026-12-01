@@ -10,6 +10,7 @@ html{scroll-padding-top:env(safe-area-inset-top,0px)}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#0f161c;--card:#18222b;--tx:#e6edf3;--mu:#92a1af;--bd:#2b3945;--ac:#5cb8ea;--acx:#06202f;--line:#5cb8ea;--wn:#f5c06b;--wb:#3a2c10;--ok:#12302a}}
 :root[data-theme="dark"]{color-scheme:dark;--bg:#0f161c;--card:#18222b;--tx:#e6edf3;--mu:#92a1af;--bd:#2b3945;--ac:#5cb8ea;--acx:#06202f;--line:#5cb8ea;--wn:#f5c06b;--wb:#3a2c10;--ok:#12302a}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.6 "Segoe UI",Tahoma,system-ui,sans-serif}
 main{max-width:720px;margin:0 auto;padding:18px 14px 40px}
 h1{font-size:24px;margin:4px 0 2px}
@@ -36,6 +37,8 @@ li.done .t{text-decoration:line-through}
 .act{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;align-items:center}
 .act .btn{padding:5px 12px;font-size:15px}
 .msg{color:var(--mu);padding:18px;border:1px dashed var(--bd);border-radius:12px}
+.banner{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;margin:0 0 14px}
+.banner p{margin:0;font-weight:600}
 </style>
 </head>
 <body>
@@ -43,14 +46,18 @@ li.done .t{text-decoration:line-through}
 <h1>مخطط الزيارات</h1>
 <p class="sub">الصق القائمة وخذ المسار مرتبًا مع الأرقام والأحياء.</p>
 <textarea id="ta" placeholder="الصق هنا: الاسم، الجوال، الحي، ثم خط العرض وخط الطول (كل واحد في سطر)"></textarea>
-<div class="row">
+<div class="row" id="controls">
 <select id="mode" aria-label="ترتيب المسار">
 <option value="sh">أقصر مسار</option>
 <option value="ns">من الشمال للجنوب</option>
 <option value="sn">من الجنوب للشمال</option>
 </select>
 <label><input type="checkbox" id="skip"> تخطي اللي عليه ملاحظة (مغلق / سبق الزيارة)</label>
-<button id="clr">مسح</button>
+<button id="clr" type="button">مسح</button>
+</div>
+<div id="banner" class="banner" hidden>
+<p>هذا مسار تمت مشاركته معك</p>
+<button type="button" id="fresh" class="pri">ابدأ مسار جديد</button>
 </div>
 <div id="out"></div>
 </main>
@@ -167,20 +174,91 @@ function link(ch,prev){
   const w=ch.slice(0,-1).map(cc).join('%7C');
   return 'https://www.google.com/maps/dir/?api=1&travelmode=driving'+(prev?'&origin='+cc(prev):'')+(w?'&waypoints='+w:'')+'&destination='+cc(ch[ch.length-1]);
 }
-let cur=[];
-function render(){
-  LS.set('txt',ta.value);
-  let pts=parse(ta.value);
-  if($('#skip').checked)pts=pts.filter(p=>!p.notes.length);
-  if(!pts.length){out.innerHTML='<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>';cur=[];return}
-  const m=$('#mode').value;
-  cur=m==='ns'?[...pts].sort((a,b)=>b.lat-a.lat):m==='sn'?[...pts].sort((a,b)=>a.lat-b.lat):shortest(pts);
+let cur=[],shared=false;
+function bytesToB64url(bytes){
+  let bin='';
+  for(let i=0;i<bytes.length;i+=0x8000)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));
+  return btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
+function b64urlToBytes(s){
+  s=s.replace(/-/g,'+').replace(/_/g,'/');
+  while(s.length%4)s+='=';
+  const bin=atob(s),out=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);
+  return out;
+}
+async function deflateRaw(bytes){
+  const stream=new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function inflateRaw(bytes){
+  const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+function rowsOf(list){
+  return list.map(p=>[p.title||'',p.person||'',p.phone||'',p.hood||'',Math.round((+p.lat)*1e6)/1e6,Math.round((+p.lng)*1e6)/1e6,(p.notes||[]).slice()]);
+}
+async function encodeRoute(list){
+  const raw=new TextEncoder().encode(JSON.stringify(rowsOf(list)));
+  if(typeof CompressionStream==='function')return 'z'+bytesToB64url(await deflateRaw(raw));
+  return 'u'+bytesToB64url(raw);
+}
+function rowsToStops(rows){
+  if(!Array.isArray(rows))throw new Error('rows');
+  return rows.map(r=>{
+    if(!Array.isArray(r)||r.length<6)throw new Error('row');
+    const lat=+r[4],lng=+r[5];
+    if(!Number.isFinite(lat)||!Number.isFinite(lng))throw new Error('ll');
+    const phone=r[2]==null?'':String(r[2]);
+    const notes=Array.isArray(r[6])?r[6].map(x=>String(x)):[];
+    return{title:r[0]==null?'':String(r[0]),person:r[1]==null?'':String(r[1]),phone,phones:phone?[phone]:[],hood:r[3]==null?'':String(r[3]),lat,lng,notes};
+  });
+}
+async function decodeRoute(payload){
+  if(!payload||payload.length<2)throw new Error('short');
+  const flag=payload[0];
+  let bytes=b64urlToBytes(payload.slice(1));
+  if(flag==='z'){
+    if(typeof DecompressionStream!=='function')throw new Error('inflate');
+    bytes=await inflateRaw(bytes);
+  }else if(flag!=='u')throw new Error('flag');
+  return rowsToStops(JSON.parse(new TextDecoder().decode(bytes)));
+}
+function setShared(on){
+  shared=on;
+  $('#ta').hidden=on;
+  $('#controls').hidden=on;
+  $('#banner').hidden=!on;
+}
+function sharePayload(){
+  const m=location.hash.match(/^#r=(.+)$/);
+  if(!m)return null;
+  try{return decodeURIComponent(m[1])}catch(e){return m[1]}
+}
+let hashGen=0;
+async function applyHash(){
+  const gen=++hashGen,payload=sharePayload();
+  if(!payload){setShared(false);render();return}
+  try{
+    const pts=await decodeRoute(payload);
+    if(gen!==hashGen)return;
+    setShared(true);
+    paint(pts);
+  }catch(e){
+    if(gen!==hashGen)return;
+    setShared(false);
+    render();
+  }
+}
+function paint(list){
+  cur=list;
+  if(!cur.length){out.innerHTML='<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>';return}
   let h='<div class="sum">'+cur.length+' معاملة، حوالي '+Math.round(len(cur))+' كم بين النقاط</div><div class="routes">';
   for(let i=0;i<cur.length;i+=10){
     const ch=cur.slice(i,i+10);
     h+='<a class="btn pri" target="_blank" rel="noopener" href="'+link(ch,i?cur[i-1]:null)+'">افتح المسار '+(i+1)+' إلى '+(i+ch.length)+'</a>';
   }
-  h+='<button id="cp">نسخ القائمة</button></div><ol>';
+  h+='<button id="cp" type="button">نسخ القائمة</button><button id="sh" type="button" class="pri">مشاركة</button></div><ol>';
   cur.forEach((p,i)=>{
     const phones=p.phones&&p.phones.length?p.phones:(p.phone?[p.phone]:[]);
     const k=cc(p)+phones.join(','),d=done[k];
@@ -196,6 +274,31 @@ function render(){
   });
   out.innerHTML=h+'</ol>';
 }
+function render(){
+  if(shared)return;
+  LS.set('txt',ta.value);
+  let pts=parse(ta.value);
+  if($('#skip').checked)pts=pts.filter(p=>!p.notes.length);
+  if(!pts.length){cur=[];out.innerHTML='<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>';return}
+  const m=$('#mode').value;
+  paint(m==='ns'?[...pts].sort((a,b)=>b.lat-a.lat):m==='sn'?[...pts].sort((a,b)=>a.lat-b.lat):shortest(pts));
+}
+function copyUrl(url){
+  const mark=()=>{const b=$('#sh');if(!b)return;b.textContent='تم نسخ الرابط';setTimeout(()=>{if($('#sh'))$('#sh').textContent='مشاركة'},1500)};
+  const fb=()=>{const x=document.createElement('textarea');x.value=url;document.body.appendChild(x);x.select();try{document.execCommand('copy')}catch(e){}x.remove();mark()};
+  try{navigator.clipboard.writeText(url).then(mark).catch(fb)}catch(e){fb()}
+}
+async function shareLink(){
+  if(!cur.length)return;
+  let payload;
+  try{payload=await encodeRoute(cur)}catch(e){return}
+  const url=location.href.split('#')[0]+'#r='+payload;
+  if(typeof navigator.share==='function'){
+    try{await navigator.share({url})}catch(e){if(!e||e.name!=='AbortError'){}}
+    return;
+  }
+  copyUrl(url);
+}
 function copyText(){
   const t=cur.map((p,i)=>{
     const phones=(p.phones&&p.phones.length?p.phones:(p.phone?[p.phone]:[])).join(' / ');
@@ -205,7 +308,7 @@ function copyText(){
   try{navigator.clipboard.writeText(t).catch(fb)}catch(e){fb()}
   const b=$('#cp');if(b){b.textContent='تم النسخ';setTimeout(()=>{if($('#cp'))$('#cp').textContent='نسخ القائمة'},1500)}
 }
-out.addEventListener('click',e=>{if(e.target.id==='cp')copyText()});
+out.addEventListener('click',e=>{if(e.target.id==='cp')copyText();if(e.target.id==='sh')shareLink()});
 out.addEventListener('change',e=>{
   const k=e.target.dataset&&e.target.dataset.k;if(!k)return;
   if(e.target.checked)done[k]=1;else delete done[k];
@@ -215,7 +318,10 @@ ta.addEventListener('input',render);
 $('#mode').addEventListener('change',render);
 $('#skip').addEventListener('change',render);
 $('#clr').addEventListener('click',()=>{ta.value='';done={};LS.set('done','{}');render();ta.focus()});
-ta.value=LS.get('txt')||'';render();
+$('#fresh').addEventListener('click',()=>{history.replaceState(null,'',location.pathname+location.search);setShared(false);render();ta.focus()});
+window.addEventListener('hashchange',()=>{applyHash()});
+ta.value=LS.get('txt')||'';
+if(sharePayload())applyHash();else render();
 </script>
 </body>
 </html>
