@@ -2,6 +2,7 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'none'; worker-src 'self' blob:">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>مخطط الزيارات</title>
 <style>
@@ -31,6 +32,7 @@ li:last-child::before{display:none}
 .c{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:10px 14px}
 li.done .c{background:var(--ok);opacity:.7}
 li.done .t{text-decoration:line-through}
+li.drop .c,.sheet.drop{outline:2px dashed var(--ac);outline-offset:2px}
 .t{font-weight:700}
 .m{color:var(--mu);font-size:15px}
 .tag{display:inline-block;background:var(--wb);color:var(--wn);border-radius:6px;padding:0 8px;font-size:13px;margin:4px 0 0 6px}
@@ -39,6 +41,20 @@ li.done .t{text-decoration:line-through}
 .msg{color:var(--mu);padding:18px;border:1px dashed var(--bd);border-radius:12px}
 .banner{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;margin:0 0 14px}
 .banner p{margin:0;font-weight:600}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:flex-end;justify-content:center;z-index:20;padding:12px}
+.sheet{background:var(--card);color:var(--tx);border:1px solid var(--bd);border-radius:16px 16px 12px 12px;padding:16px;width:min(520px,100%);max-height:90vh;overflow:auto}
+.sheet h2{margin:0 0 10px;font-size:18px}
+.sheet label{display:flex;flex-direction:column;align-items:stretch;gap:4px;margin:8px 0;color:var(--tx)}
+.sheet input,.sheet select{font:inherit;padding:10px;border-radius:10px;border:1px solid var(--bd);background:var(--bg);color:var(--tx);width:100%;min-height:44px}
+.sheet .row button{min-height:44px}
+.err{color:var(--wn);margin:0 0 8px;font-weight:600}
+.viewer{position:fixed;inset:0;background:var(--bg);color:var(--tx);z-index:30;overflow:auto;padding:12px 12px 28px;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.viewer *{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.viewer img,.viewer canvas{max-width:100%;height:auto;display:block;margin:8px auto}
+.vbar{display:flex;gap:10px;align-items:center;position:sticky;top:0;background:var(--bg);padding:6px 0}
+.note{color:var(--mu);font-size:14px;margin:6px 0}
+.vfile{display:block;width:100%;text-align:right;margin:6px 0;min-height:44px}
+pre.viewtext{white-space:pre-wrap;word-break:break-word;background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px}
 </style>
 </head>
 <body>
@@ -54,13 +70,29 @@ li.done .t{text-decoration:line-through}
 </select>
 <label><input type="checkbox" id="skip"> تخطي اللي عليه ملاحظة (مغلق / سبق الزيارة)</label>
 <button id="clr" type="button">مسح</button>
+<button id="imp" type="button">استيراد ملف</button>
 </div>
+<input id="zipPick" type="file" accept=".zip" hidden>
+<input id="casePick" type="file" accept=".case" hidden>
 <div id="banner" class="banner" hidden>
-<p>هذا مسار تمت مشاركته معك</p>
+<p>هذا مسار تمت مشاركته معك<span id="remain"></span></p>
 <button type="button" id="fresh" class="pri">ابدأ مسار جديد</button>
 </div>
 <div id="out"></div>
 </main>
+<div id="modal" class="modal" hidden>
+<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+<h2 id="modalTitle"></h2>
+<div id="modalBody"></div>
+<div class="row" id="modalAct"></div>
+</div>
+</div>
+<div id="view" class="viewer" hidden>
+<div class="vbar"><button type="button" id="vclose">إغلاق</button><strong id="vtitle"></strong></div>
+<p class="note">العرض فقط، لا يمنع لقطة الشاشة</p>
+<div id="vlist"></div>
+<div id="vstage"></div>
+</div>
 <script>
 const $=s=>document.querySelector(s);
 const LS={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
@@ -174,7 +206,9 @@ function link(ch,prev){
   const w=ch.slice(0,-1).map(cc).join('%7C');
   return 'https://www.google.com/maps/dir/?api=1&travelmode=driving'+(prev?'&origin='+cc(prev):'')+(w?'&waypoints='+w:'')+'&destination='+cc(ch[ch.length-1]);
 }
-let cur=[],shared=false;
+let cur=[],shared=false,hashGen=0,formResolve=null,pendingIndex=-1,panelIndex=-1,remainTimer=0,openZip=null;
+const zipKeys=new Set();
+const blobUrls=[];
 function bytesToB64url(bytes){
   let bin='';
   for(let i=0;i<bytes.length;i+=0x8000)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));
@@ -198,130 +232,866 @@ async function inflateRaw(bytes){
 function rowsOf(list){
   return list.map(p=>[p.title||'',p.person||'',p.phone||'',p.hood||'',Math.round((+p.lat)*1e6)/1e6,Math.round((+p.lng)*1e6)/1e6,(p.notes||[]).slice()]);
 }
-async function encodeRoute(list){
-  const raw=new TextEncoder().encode(JSON.stringify(rowsOf(list)));
-  if(typeof CompressionStream==='function')return 'z'+bytesToB64url(await deflateRaw(raw));
-  return 'u'+bytesToB64url(raw);
+async function encodeRoute(list, opt){
+  opt = opt || {};
+  const raw = new TextEncoder().encode(JSON.stringify({exp: opt.exp || null, stops: rowsOf(list)}));
+  let flag = 'u', bytes = raw;
+  if (typeof CompressionStream === 'function') {
+    flag = 'z';
+    bytes = await deflateRaw(raw);
+  }
+  const password = opt.password ? String(opt.password) : '';
+  if (!password) return flag + bytesToB64url(bytes);
+  const plain = new Uint8Array(1 + bytes.length);
+  plain[0] = flag.charCodeAt(0);
+  plain.set(bytes, 1);
+  const enc = await encryptBytes(plain, password);
+  const packed = new Uint8Array(28 + enc.ct.length);
+  packed.set(enc.salt, 0);
+  packed.set(enc.iv, 16);
+  packed.set(enc.ct, 28);
+  return 'e' + bytesToB64url(packed);
 }
 function rowsToStops(rows){
-  if(!Array.isArray(rows))throw new Error('rows');
-  return rows.map(r=>{
-    if(!Array.isArray(r)||r.length<6)throw new Error('row');
-    const lat=+r[4],lng=+r[5];
-    if(!Number.isFinite(lat)||!Number.isFinite(lng))throw new Error('ll');
-    const phone=r[2]==null?'':String(r[2]);
-    const notes=Array.isArray(r[6])?r[6].map(x=>String(x)):[];
-    return{title:r[0]==null?'':String(r[0]),person:r[1]==null?'':String(r[1]),phone,phones:phone?[phone]:[],hood:r[3]==null?'':String(r[3]),lat,lng,notes};
+  if (!Array.isArray(rows)) throw new Error('rows');
+  return rows.map(r => {
+    if (!Array.isArray(r) || r.length < 6) throw new Error('row');
+    const lat = +r[4], lng = +r[5];
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw new Error('ll');
+    const phone = r[2] == null ? '' : String(r[2]);
+    const notes = Array.isArray(r[6]) ? r[6].map(x => String(x)) : [];
+    return {title: r[0] == null ? '' : String(r[0]), person: r[1] == null ? '' : String(r[1]), phone, phones: phone ? [phone] : [], hood: r[3] == null ? '' : String(r[3]), lat, lng, notes};
   });
 }
-async function decodeRoute(payload){
-  if(!payload||payload.length<2)throw new Error('short');
-  const flag=payload[0];
-  let bytes=b64urlToBytes(payload.slice(1));
-  if(flag==='z'){
-    if(typeof DecompressionStream!=='function')throw new Error('inflate');
-    bytes=await inflateRaw(bytes);
-  }else if(flag!=='u')throw new Error('flag');
-  return rowsToStops(JSON.parse(new TextDecoder().decode(bytes)));
+function unpackRoute(data){
+  if (Array.isArray(data)) return {exp: null, stops: rowsToStops(data)};
+  if (!data || !Array.isArray(data.stops)) throw new Error('rows');
+  const exp = data.exp == null ? null : +data.exp;
+  return {exp: Number.isFinite(exp) ? exp : null, stops: rowsToStops(data.stops)};
+}
+async function decodePacked(flag, bytes){
+  if (flag === 'z') {
+    if (typeof DecompressionStream !== 'function') throw new Error('inflate');
+    bytes = await inflateRaw(bytes);
+  } else if (flag !== 'u') throw new Error('flag');
+  return unpackRoute(JSON.parse(new TextDecoder().decode(bytes)));
+}
+async function decodeRoute(payload, password){
+  if (!payload || payload.length < 2) throw new Error('short');
+  const flag = payload[0];
+  if (flag === 'e') {
+    if (!password) throw new Error('badpass');
+    const packed = b64urlToBytes(payload.slice(1));
+    if (packed.length < 29) throw new Error('short');
+    let plain;
+    try { plain = await decryptBytes(packed.subarray(28), password, packed.subarray(0, 16), packed.subarray(16, 28)); }
+    catch (e) { throw new Error('badpass'); }
+    if (!plain.length) throw new Error('badpass');
+    return decodePacked(String.fromCharCode(plain[0]), plain.subarray(1));
+  }
+  return decodePacked(flag, b64urlToBytes(payload.slice(1)));
+}
+function bytesToB64(bytes){
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+function b64ToBytes(s){
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function deriveKey(password, salt){
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    {name: 'PBKDF2', salt, iterations: 200000, hash: 'SHA-256'},
+    base,
+    {name: 'AES-GCM', length: 256},
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+async function encryptBytes(plain, password){
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(password, salt);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, key, plain));
+  return {salt, iv, ct};
+}
+async function decryptBytes(ct, password, salt, iv){
+  const key = await deriveKey(password, salt);
+  return new Uint8Array(await crypto.subtle.decrypt({name: 'AES-GCM', iv}, key, ct));
+}
+function caseKey(p){
+  const ph = normPhone(p.phone || '');
+  if (ph) return ph;
+  return (+p.lat).toFixed(6) + ',' + (+p.lng).toFixed(6);
+}
+let dbChain = Promise.resolve();
+function queued(fn){
+  const run = dbChain.then(fn, fn);
+  dbChain = run.then(() => {}, () => {});
+  return run;
+}
+function openDb(){
+  return new Promise((resolve, reject) => {
+    let req;
+    try { req = indexedDB.open('planner'); }
+    catch (e) { reject(e); return; }
+    req.onerror = () => reject(req.error);
+    req.onupgradeneeded = () => {
+      try {
+        if (!req.result.objectStoreNames.contains('cases')) req.result.createObjectStore('cases', {keyPath: 'key'});
+      } catch (e) {}
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      if (db.objectStoreNames.contains('cases')) { resolve(db); return; }
+      const next = db.version + 1;
+      db.close();
+      let req2;
+      try { req2 = indexedDB.open('planner', next); }
+      catch (e) { reject(e); return; }
+      req2.onupgradeneeded = () => {
+        if (!req2.result.objectStoreNames.contains('cases')) req2.result.createObjectStore('cases', {keyPath: 'key'});
+      };
+      req2.onsuccess = () => resolve(req2.result);
+      req2.onerror = () => reject(req2.error);
+    };
+  });
+}
+function dbGet(key){
+  return queued(() => openDb().then(db => new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction('cases', 'readonly');
+      const req = tx.objectStore('cases').get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+      tx.oncomplete = () => { try { db.close(); } catch (e) {} };
+      tx.onerror = () => { try { db.close(); } catch (e) {} reject(tx.error); };
+    } catch (e) { try { db.close(); } catch (_) {} reject(e); }
+  })));
+}
+function dbPut(rec){
+  return queued(() => openDb().then(db => new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction('cases', 'readwrite');
+      tx.objectStore('cases').put(rec);
+      tx.oncomplete = () => { try { db.close(); } catch (e) {} resolve(); };
+      tx.onerror = () => { try { db.close(); } catch (e) {} reject(tx.error); };
+    } catch (e) { try { db.close(); } catch (_) {} reject(e); }
+  })));
+}
+function dbDel(key){
+  return queued(() => openDb().then(db => new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction('cases', 'readwrite');
+      tx.objectStore('cases').delete(key);
+      tx.oncomplete = () => { try { db.close(); } catch (e) {} resolve(); };
+      tx.onerror = () => { try { db.close(); } catch (e) {} reject(tx.error); };
+    } catch (e) { try { db.close(); } catch (_) {} reject(e); }
+  })));
+}
+function loadZipKeys(){
+  return queued(async () => {
+    let db;
+    try { db = await openDb(); }
+    catch (e) { return; }
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('cases', 'readonly');
+        const req = tx.objectStore('cases').openCursor();
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const row = req.result;
+          if (!row) return;
+          if (row.value && row.value.zip) zipKeys.add(row.key);
+          row.continue();
+        };
+        tx.oncomplete = () => { try { db.close(); } catch (e) {} resolve(); };
+        tx.onerror = () => { try { db.close(); } catch (e) {} reject(tx.error); };
+      });
+    } catch (e) { try { db.close(); } catch (_) {} }
+  });
+}
+async function persistStore(){
+  try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); }
+  catch (e) {}
+}
+async function exportCaseFile(rec, password, expiresAt){
+  const zipB64 = rec.zip ? bytesToB64(new Uint8Array(await rec.zip.arrayBuffer())) : null;
+  const payload = {
+    key: rec.key, name: rec.name || '', phone: rec.phone || '', hood: rec.hood || '',
+    zipName: rec.zipName || '', notes: rec.notes || [], expiresAt: expiresAt == null ? null : expiresAt, zip: zipB64
+  };
+  const enc = await encryptBytes(new TextEncoder().encode(JSON.stringify(payload)), password);
+  const header = JSON.stringify({magic: 'RVCASE', v: 1, salt: bytesToB64(enc.salt), iv: bytesToB64(enc.iv)});
+  return new Blob([header + '\n' + bytesToB64(enc.ct)], {type: 'application/octet-stream'});
+}
+async function importCaseText(text, password){
+  const nl = String(text).indexOf('\n');
+  if (nl < 0) throw new Error('badfile');
+  let header;
+  try { header = JSON.parse(text.slice(0, nl).replace(/\r$/, '')); }
+  catch (e) { throw new Error('badfile'); }
+  if (!header || header.magic !== 'RVCASE' || header.v !== 1) throw new Error('badfile');
+  let plain;
+  try { plain = await decryptBytes(b64ToBytes(text.slice(nl + 1).replace(/\s+/g, '')), password, b64ToBytes(header.salt), b64ToBytes(header.iv)); }
+  catch (e) { throw new Error('badpass'); }
+  let data;
+  try { data = JSON.parse(new TextDecoder().decode(plain)); }
+  catch (e) { throw new Error('badfile'); }
+  if (data.expiresAt && Date.now() > data.expiresAt) {
+    if (data.key) {
+      try { await dbDel(String(data.key)); } catch (e) {}
+      zipKeys.delete(String(data.key));
+    }
+    throw new Error('expired');
+  }
+  const rec = {
+    key: String(data.key || ''),
+    name: data.name || '',
+    phone: data.phone || '',
+    hood: data.hood || '',
+    zip: data.zip ? new Blob([b64ToBytes(data.zip)]) : null,
+    zipName: data.zipName || '',
+    notes: Array.isArray(data.notes) ? data.notes.map(x => String(x)) : [],
+    expiresAt: data.expiresAt || null,
+    updated: Date.now()
+  };
+  if (!rec.key) throw new Error('badfile');
+  await dbPut(rec);
+  if (rec.zip) zipKeys.add(rec.key); else zipKeys.delete(rec.key);
+  await persistStore();
+  return rec;
+}
+function u16(u8, o){ return u8[o] | (u8[o + 1] << 8); }
+function u32(u8, o){ return (u8[o] | (u8[o + 1] << 8) | (u8[o + 2] << 16) | (u8[o + 3] << 24)) >>> 0; }
+function findEOCD(u8){
+  const min = Math.max(0, u8.length - 22 - 65535);
+  for (let i = u8.length - 22; i >= min; i--) {
+    if (u8[i] !== 0x50 || u8[i + 1] !== 0x4b || u8[i + 2] !== 0x05 || u8[i + 3] !== 0x06) continue;
+    if (i + 22 + u16(u8, i + 20) === u8.length) return i;
+  }
+  return -1;
+}
+async function readZip(blob){
+  const u8 = new Uint8Array(await blob.arrayBuffer());
+  const eocd = findEOCD(u8);
+  if (eocd < 0) throw new Error('badzip');
+  const entries = u16(u8, eocd + 10);
+  const cdSize = u32(u8, eocd + 12);
+  const cdOff = u32(u8, eocd + 16);
+  if (entries === 0xFFFF || cdSize === 0xFFFFFFFF || cdOff === 0xFFFFFFFF || u16(u8, eocd + 4) === 0xFFFF) throw new Error('zip64');
+  const files = [];
+  let p = cdOff;
+  for (let n = 0; n < entries; n++) {
+    if (p + 46 > u8.length || u32(u8, p) !== 0x02014b50) throw new Error('badzip');
+    const flags = u16(u8, p + 8);
+    const method = u16(u8, p + 10);
+    const compSize = u32(u8, p + 20);
+    const size = u32(u8, p + 24);
+    const nameLen = u16(u8, p + 28);
+    const extraLen = u16(u8, p + 30);
+    const commentLen = u16(u8, p + 32);
+    const local = u32(u8, p + 42);
+    if (compSize === 0xFFFFFFFF || size === 0xFFFFFFFF || local === 0xFFFFFFFF) throw new Error('zip64');
+    if ((flags & 1) || method === 99) throw new Error('encrypted');
+    const name = new TextDecoder('utf-8').decode(u8.subarray(p + 46, p + 46 + nameLen));
+    files.push({name, method, compSize, size, local, dir: name.endsWith('/')});
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return {u8, files};
+}
+function localDataOffset(u8, localOff){
+  if (localOff + 30 > u8.length || u32(u8, localOff) !== 0x04034b50) throw new Error('badzip');
+  const start = localOff + 30 + u16(u8, localOff + 26) + u16(u8, localOff + 28);
+  if (start > u8.length) throw new Error('badzip');
+  return start;
+}
+async function unzipEntry(u8, entry){
+  const start = localDataOffset(u8, entry.local);
+  if (start + entry.compSize > u8.length) throw new Error('badzip');
+  const comp = u8.subarray(start, start + entry.compSize);
+  if (entry.method === 0) return comp;
+  if (entry.method === 8) {
+    if (typeof DecompressionStream !== 'function') throw new Error('inflate');
+    return inflateRaw(comp);
+  }
+  throw new Error('method');
+}
+function kindOf(name){
+  const n = name.toLowerCase();
+  if (/\.(png|jpe?g|gif|webp|bmp|svg)$/.test(n)) return 'image';
+  if (/\.(txt|csv|json|text|log|md)$/.test(n)) return 'text';
+  if (/\.pdf$/.test(n)) return 'pdf';
+  return 'other';
+}
+function mimeOf(name){
+  const n = name.toLowerCase();
+  if (n.endsWith('.png')) return 'image/png';
+  if (n.endsWith('.jpg') || n.endsWith('.jpeg')) return 'image/jpeg';
+  if (n.endsWith('.gif')) return 'image/gif';
+  if (n.endsWith('.webp')) return 'image/webp';
+  if (n.endsWith('.bmp')) return 'image/bmp';
+  if (n.endsWith('.svg')) return 'image/svg+xml';
+  return 'application/octet-stream';
+}
+function zipErrorText(code){
+  if (code === 'zip64') return 'صيغة zip64 غير مدعومة';
+  if (code === 'encrypted') return 'الملف المضغوط محمي بكلمة مرور';
+  return 'تعذر قراءة الملف المضغوط';
+}
+function trackUrl(u){ blobUrls.push(u); return u; }
+function revokeAll(){
+  while (blobUrls.length) URL.revokeObjectURL(blobUrls.pop());
+}
+let pdfjsPromise = null;
+function loadPdfjs(){
+  if (!pdfjsPromise) {
+    pdfjsPromise = import(new URL('vendor/pdf.min.mjs', document.baseURI).href).then(lib => {
+      lib.GlobalWorkerOptions.workerSrc = new URL('vendor/pdf.worker.min.mjs', document.baseURI).href;
+      return lib;
+    }).catch(e => { pdfjsPromise = null; throw e; });
+  }
+  return pdfjsPromise;
+}
+async function showPdf(bytes, stage){
+  const lib = await loadPdfjs();
+  const doc = await lib.getDocument({
+    data: bytes.slice(),
+    disableAutoFetch: true,
+    disableStream: true,
+    isEvalSupported: false,
+    disableFontFace: true,
+    useSystemFonts: true,
+    useWorkerFetch: false,
+    verbosity: 0
+  }).promise;
+  for (let i = 1; i <= doc.numPages; i++) {
+    const page = await doc.getPage(i);
+    const viewport = page.getViewport({scale: 1.2});
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+    canvas.draggable = false;
+    stage.appendChild(canvas);
+    const task = page.render({canvasContext: canvas.getContext('2d'), viewport, canvas});
+    await task.promise;
+  }
+  await doc.destroy();
+}
+function closeViewer(){
+  $('#view').hidden = true;
+  $('#vstage').innerHTML = '';
+  $('#vlist').innerHTML = '';
+  openZip = null;
+  revokeAll();
+}
+async function showEntry(f){
+  revokeAll();
+  const stage = $('#vstage');
+  stage.innerHTML = '';
+  let bytes;
+  try { bytes = await unzipEntry(openZip.u8, f); }
+  catch (e) { stage.textContent = zipErrorText(e && e.message); return; }
+  const kind = kindOf(f.name);
+  if (kind === 'image') {
+    const img = document.createElement('img');
+    img.alt = f.name;
+    img.draggable = false;
+    img.src = trackUrl(URL.createObjectURL(new Blob([bytes], {type: mimeOf(f.name)})));
+    stage.appendChild(img);
+  } else if (kind === 'text') {
+    const pre = document.createElement('pre');
+    pre.className = 'viewtext';
+    pre.textContent = new TextDecoder('utf-8').decode(bytes);
+    stage.appendChild(pre);
+  } else if (kind === 'pdf') {
+    try { await showPdf(bytes, stage); }
+    catch (e) { stage.textContent = 'تعذر عرض ملف PDF'; }
+  } else {
+    const p = document.createElement('p');
+    p.textContent = f.name + ' — لا يمكن عرض هذا النوع';
+    stage.appendChild(p);
+  }
+}
+async function openViewer(blob, title){
+  revokeAll();
+  openZip = null;
+  $('#vstage').innerHTML = '';
+  $('#vlist').innerHTML = '';
+  $('#vtitle').textContent = title || '';
+  $('#view').hidden = false;
+  let zip;
+  try { zip = await readZip(blob); }
+  catch (e) { $('#vstage').textContent = zipErrorText(e && e.message); return; }
+  openZip = zip;
+  zip.files.forEach(f => {
+    if (f.dir) return;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn vfile';
+    b.textContent = f.name;
+    b.addEventListener('click', () => { showEntry(f); });
+    $('#vlist').appendChild(b);
+  });
+}
+function closeSheet(){
+  panelIndex = -1;
+  $('#modal').hidden = true;
+  $('#modalBody').innerHTML = '';
+  $('#modalAct').innerHTML = '';
+}
+function askForm(title, html, okLabel){
+  return new Promise(resolve => {
+    if (formResolve) {
+      const prev = formResolve;
+      formResolve = null;
+      prev(null);
+    }
+    formResolve = resolve;
+    $('#modalTitle').textContent = title;
+    $('#modalBody').innerHTML = html;
+    const act = $('#modalAct');
+    act.innerHTML = '';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'إلغاء';
+    const ok = document.createElement('button');
+    ok.type = 'button';
+    ok.className = 'pri';
+    ok.textContent = okLabel;
+    const finish = val => {
+      if (formResolve !== resolve) return;
+      formResolve = null;
+      closeSheet();
+      resolve(val);
+    };
+    cancel.onclick = () => finish(null);
+    ok.onclick = () => {
+      const dur = $('#dur'), pw = $('#pw');
+      finish({dur: dur ? dur.value : '', password: pw ? pw.value : ''});
+    };
+    act.appendChild(cancel);
+    act.appendChild(ok);
+    $('#modal').hidden = false;
+    const pw = $('#pw');
+    if (pw) setTimeout(() => pw.focus(), 0);
+  });
+}
+function notice(text){
+  return new Promise(resolve => {
+    if (formResolve) {
+      const prev = formResolve;
+      formResolve = null;
+      prev(null);
+    }
+    $('#modalTitle').textContent = 'تنبيه';
+    $('#modalBody').innerHTML = '<p>' + esc(text) + '</p>';
+    const act = $('#modalAct');
+    act.innerHTML = '';
+    const ok = document.createElement('button');
+    ok.type = 'button';
+    ok.className = 'pri';
+    ok.textContent = 'حسنًا';
+    ok.onclick = () => { closeSheet(); resolve(); };
+    act.appendChild(ok);
+    $('#modal').hidden = false;
+  });
+}
+function remainText(exp){
+  const ms = +exp - Date.now();
+  if (ms <= 0) return 'انتهت الصلاحية';
+  const mins = Math.max(1, Math.ceil(ms / 60000));
+  if (mins < 60) return 'يتبقى ' + mins + ' د';
+  const h = Math.floor(mins / 60), m = mins % 60;
+  return 'يتبقى ' + h + ' س' + (m ? ' و ' + m + ' د' : '');
+}
+function clearHash(){ history.replaceState(null, '', location.pathname + location.search); }
+function stopRemain(){
+  if (remainTimer) clearInterval(remainTimer);
+  remainTimer = 0;
+  const el = $('#remain');
+  if (el) el.textContent = '';
+}
+function startRemain(exp){
+  stopRemain();
+  const el = $('#remain');
+  if (!exp || !el) return;
+  const tick = () => {
+    if (!shared) { stopRemain(); return; }
+    if (Date.now() > exp) {
+      stopRemain();
+      clearHash();
+      setShared(false);
+      cur = [];
+      out.innerHTML = '<div class="msg">انتهت صلاحية الرابط</div>';
+      return;
+    }
+    el.textContent = ' — ' + remainText(exp);
+  };
+  tick();
+  remainTimer = setInterval(tick, 1000);
 }
 function setShared(on){
-  shared=on;
-  $('#ta').hidden=on;
-  $('#controls').hidden=on;
-  $('#banner').hidden=!on;
+  shared = on;
+  $('#ta').hidden = on;
+  $('#controls').hidden = on;
+  $('#banner').hidden = !on;
 }
 function sharePayload(){
-  const m=location.hash.match(/^#r=(.+)$/);
-  if(!m)return null;
-  try{return decodeURIComponent(m[1])}catch(e){return m[1]}
+  const m = location.hash.match(/^#r=(.+)$/);
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
 }
-let hashGen=0;
 async function applyHash(){
-  const gen=++hashGen,payload=sharePayload();
-  if(!payload){setShared(false);render();return}
-  try{
-    const pts=await decodeRoute(payload);
-    if(gen!==hashGen)return;
-    setShared(true);
-    paint(pts);
-  }catch(e){
-    if(gen!==hashGen)return;
-    setShared(false);
-    render();
+  const gen = ++hashGen;
+  if (formResolve) {
+    const prev = formResolve;
+    formResolve = null;
+    closeSheet();
+    prev(null);
+  }
+  const payload = sharePayload();
+  stopRemain();
+  if (!payload) { setShared(false); render(); return; }
+  let password = '', err = '';
+  while (true) {
+    if (payload[0] === 'e') {
+      const ans = await askForm('كلمة المرور', (err ? '<p class="err">' + esc(err) + '</p>' : '') + '<label>كلمة المرور<input id="pw" type="password" autocomplete="off"></label>', 'فتح');
+      if (gen !== hashGen) return;
+      if (!ans) { clearHash(); setShared(false); render(); return; }
+      password = ans.password || '';
+    }
+    try {
+      const decoded = await decodeRoute(payload, password);
+      if (gen !== hashGen) return;
+      if (decoded.exp && Date.now() > decoded.exp) {
+        clearHash();
+        setShared(false);
+        cur = [];
+        out.innerHTML = '<div class="msg">انتهت صلاحية الرابط</div>';
+        return;
+      }
+      setShared(true);
+      startRemain(decoded.exp);
+      paint(decoded.stops);
+      return;
+    } catch (e) {
+      if (gen !== hashGen) return;
+      if (payload[0] === 'e' && e && e.message === 'badpass') { err = 'كلمة المرور غير صحيحة'; continue; }
+      setShared(false);
+      render();
+      return;
+    }
   }
 }
 function paint(list){
-  cur=list;
-  if(!cur.length){out.innerHTML='<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>';return}
-  let h='<div class="sum">'+cur.length+' معاملة، حوالي '+Math.round(len(cur))+' كم بين النقاط</div><div class="routes">';
-  for(let i=0;i<cur.length;i+=10){
-    const ch=cur.slice(i,i+10);
-    h+='<a class="btn pri" target="_blank" rel="noopener" href="'+link(ch,i?cur[i-1]:null)+'">افتح المسار '+(i+1)+' إلى '+(i+ch.length)+'</a>';
+  cur = list;
+  if (!cur.length) { out.innerHTML = '<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>'; return; }
+  let h = '<div class="sum">' + cur.length + ' معاملة، حوالي ' + Math.round(len(cur)) + ' كم بين النقاط</div><div class="routes">';
+  for (let i = 0; i < cur.length; i += 10) {
+    const ch = cur.slice(i, i + 10);
+    h += '<a class="btn pri" target="_blank" rel="noopener" href="' + link(ch, i ? cur[i - 1] : null) + '">افتح المسار ' + (i + 1) + ' إلى ' + (i + ch.length) + '</a>';
   }
-  h+='<button id="cp" type="button">نسخ القائمة</button><button id="sh" type="button" class="pri">مشاركة</button></div><ol>';
-  cur.forEach((p,i)=>{
-    const phones=p.phones&&p.phones.length?p.phones:(p.phone?[p.phone]:[]);
-    const k=cc(p)+phones.join(','),d=done[k];
-    const phoneHtml=phones.map(ph=>'<a href="tel:'+ph+'" dir="ltr">'+ph+'</a>').join(' · ');
-    let meta=esc(p.hood);
-    if(phoneHtml)meta+=(meta?' · ':'')+phoneHtml;
-    h+='<li class="'+(d?'done':'')+'"><span class="n">'+(i+1)+'</span><div class="c"><div class="t">'+esc(p.title)+'</div>'
-     +(p.person?'<div class="m">'+esc(p.person)+'</div>':'')
-     +(meta?'<div class="m">'+meta+'</div>':'')
-     +p.notes.map(n=>'<span class="tag">'+esc(n)+'</span>').join('')
-     +'<div class="act"><a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query='+cc(p)+'">الموقع</a>'
-     +'<label><input type="checkbox" data-k="'+esc(k)+'"'+(d?' checked':'')+'> تمت الزيارة</label></div></div></li>';
+  h += '<button id="cp" type="button">نسخ القائمة</button><button id="sh" type="button" class="pri">مشاركة</button></div><ol>';
+  cur.forEach((p, i) => {
+    const phones = p.phones && p.phones.length ? p.phones : (p.phone ? [p.phone] : []);
+    const k = cc(p) + phones.join(','), d = done[k];
+    const phoneHtml = phones.map(ph => '<a href="tel:' + ph + '" dir="ltr">' + ph + '</a>').join(' · ');
+    let meta = esc(p.hood);
+    if (phoneHtml) meta += (meta ? ' · ' : '') + phoneHtml;
+    h += '<li class="' + (d ? 'done' : '') + '"><span class="n">' + (i + 1) + '</span><div class="c"><div class="t">' + esc(p.title) + '</div>'
+      + (p.person ? '<div class="m">' + esc(p.person) + '</div>' : '')
+      + (meta ? '<div class="m">' + meta + '</div>' : '')
+      + p.notes.map(n => '<span class="tag">' + esc(n) + '</span>').join('')
+      + (zipKeys.has(caseKey(p)) ? '<span class="tag">مرفقات</span>' : '')
+      + '<div class="act"><a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=' + cc(p) + '">الموقع</a>'
+      + '<button type="button" class="btn filebtn" data-i="' + i + '">ملف</button>'
+      + '<label><input type="checkbox" data-k="' + esc(k) + '"' + (d ? ' checked' : '') + '> تمت الزيارة</label></div></div></li>';
   });
-  out.innerHTML=h+'</ol>';
+  out.innerHTML = h + '</ol>';
 }
 function render(){
-  if(shared)return;
-  LS.set('txt',ta.value);
-  let pts=parse(ta.value);
-  if($('#skip').checked)pts=pts.filter(p=>!p.notes.length);
-  if(!pts.length){cur=[];out.innerHTML='<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>';return}
-  const m=$('#mode').value;
-  paint(m==='ns'?[...pts].sort((a,b)=>b.lat-a.lat):m==='sn'?[...pts].sort((a,b)=>a.lat-b.lat):shortest(pts));
+  if (shared) return;
+  LS.set('txt', ta.value);
+  let pts = parse(ta.value);
+  if ($('#skip').checked) pts = pts.filter(p => !p.notes.length);
+  if (!pts.length) { cur = []; out.innerHTML = '<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>'; return; }
+  const m = $('#mode').value;
+  paint(m === 'ns' ? [...pts].sort((a, b) => b.lat - a.lat) : m === 'sn' ? [...pts].sort((a, b) => a.lat - b.lat) : shortest(pts));
 }
 function copyUrl(url){
-  const mark=()=>{const b=$('#sh');if(!b)return;b.textContent='تم نسخ الرابط';setTimeout(()=>{if($('#sh'))$('#sh').textContent='مشاركة'},1500)};
-  const fb=()=>{const x=document.createElement('textarea');x.value=url;document.body.appendChild(x);x.select();try{document.execCommand('copy')}catch(e){}x.remove();mark()};
-  try{navigator.clipboard.writeText(url).then(mark).catch(fb)}catch(e){fb()}
+  const mark = () => { const b = $('#sh'); if (!b) return; b.textContent = 'تم نسخ الرابط'; setTimeout(() => { if ($('#sh')) $('#sh').textContent = 'مشاركة'; }, 1500); };
+  const fb = () => { const x = document.createElement('textarea'); x.value = url; document.body.appendChild(x); x.select(); try { document.execCommand('copy'); } catch (e) {} x.remove(); mark(); };
+  try { navigator.clipboard.writeText(url).then(mark).catch(fb); } catch (e) { fb(); }
 }
 async function shareLink(){
-  if(!cur.length)return;
+  if (!cur.length) return;
+  const ans = await askForm('مشاركة المسار', '<label>مدة الرابط<select id="dur"><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24">24 ساعة</option><option value="0" selected>بدون انتهاء</option></select></label><label>كلمة المرور (اختياري)<input id="pw" type="password" autocomplete="off"></label>', 'إنشاء الرابط');
+  if (!ans) return;
+  const hours = +ans.dur || 0;
+  const exp = hours ? Date.now() + hours * 3600000 : null;
   let payload;
-  try{payload=await encodeRoute(cur)}catch(e){return}
-  const url=location.href.split('#')[0]+'#r='+payload;
-  if(typeof navigator.share==='function'){
-    try{await navigator.share({url})}catch(e){if(!e||e.name!=='AbortError'){}}
+  try { payload = await encodeRoute(cur, {exp, password: ans.password || ''}); }
+  catch (e) { return; }
+  const url = location.href.split('#')[0] + '#r=' + payload;
+  if (typeof navigator.share === 'function') {
+    try { await navigator.share({url}); } catch (e) { if (!e || e.name !== 'AbortError') {} }
     return;
   }
   copyUrl(url);
 }
-function copyText(){
-  const t=cur.map((p,i)=>{
-    const phones=(p.phones&&p.phones.length?p.phones:(p.phone?[p.phone]:[])).join(' / ');
-    return (i+1)+'. '+p.title+(p.person?' - '+p.person:'')+(phones?'\n'+phones:'')+(p.hood?'\n'+p.hood:'')+(p.notes.length?'\n('+p.notes.join(' / ')+')':'');
-  }).join('\n\n');
-  const fb=()=>{const x=document.createElement('textarea');x.value=t;document.body.appendChild(x);x.select();try{document.execCommand('copy')}catch(e){}x.remove()};
-  try{navigator.clipboard.writeText(t).catch(fb)}catch(e){fb()}
-  const b=$('#cp');if(b){b.textContent='تم النسخ';setTimeout(()=>{if($('#cp'))$('#cp').textContent='نسخ القائمة'},1500)}
+async function saveZipFor(p, file){
+  const key = caseKey(p);
+  let prev = null;
+  try { prev = await dbGet(key); } catch (e) {}
+  const rec = {
+    key,
+    name: p.title || '',
+    phone: p.phone || '',
+    hood: p.hood || '',
+    zip: file,
+    zipName: file.name || 'file.zip',
+    notes: (p.notes && p.notes.length) ? p.notes.slice() : ((prev && prev.notes) || []),
+    expiresAt: prev && prev.expiresAt ? prev.expiresAt : null,
+    updated: Date.now()
+  };
+  await dbPut(rec);
+  zipKeys.add(key);
+  await persistStore();
+  return rec;
 }
-out.addEventListener('click',e=>{if(e.target.id==='cp')copyText();if(e.target.id==='sh')shareLink()});
-out.addEventListener('change',e=>{
-  const k=e.target.dataset&&e.target.dataset.k;if(!k)return;
-  if(e.target.checked)done[k]=1;else delete done[k];
-  LS.set('done',JSON.stringify(done));e.target.closest('li').classList.toggle('done',e.target.checked);
+async function openCasePanel(i){
+  const p = cur[i];
+  if (!p) return;
+  panelIndex = i;
+  const key = caseKey(p);
+  let rec = null;
+  try { rec = await dbGet(key); } catch (e) {}
+  if (rec && rec.expiresAt && Date.now() > +rec.expiresAt) {
+    try { await dbDel(key); } catch (e) {}
+    zipKeys.delete(key);
+    closeSheet();
+    if (shared) paint(cur); else render();
+    await notice('انتهت صلاحية الملف');
+    return;
+  }
+  const has = !!(rec && rec.zip);
+  const body = document.createElement('div');
+  const info = document.createElement('p');
+  info.className = 'm';
+  info.textContent = (has ? (rec.zipName || 'ملف') : 'لا يوجد ملف مرفق') + (rec && rec.expiresAt ? ' — ' + remainText(rec.expiresAt) : '');
+  body.appendChild(info);
+  const hint = document.createElement('p');
+  hint.className = 'm';
+  hint.textContent = 'أو اسحب ملف zip وأفلته على البطاقة';
+  body.appendChild(hint);
+  const addBtn = (label, fn, pri) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = pri ? 'pri' : '';
+    b.textContent = label;
+    b.style.margin = '4px';
+    b.addEventListener('click', fn);
+    body.appendChild(b);
+  };
+  addBtn(has ? 'استبدال الملف' : 'إرفاق ملف', () => { pendingIndex = i; $('#zipPick').click(); }, true);
+  if (has) {
+    addBtn('عرض الملفات', () => { closeSheet(); openViewer(rec.zip, rec.zipName || p.title); });
+    addBtn('حذف الملف من جهازي', async () => {
+      if (!confirm('حذف الملف من جهازي؟')) return;
+      try {
+        rec.zip = null;
+        rec.zipName = '';
+        rec.updated = Date.now();
+        await dbPut(rec);
+        zipKeys.delete(key);
+        await persistStore();
+      } catch (e) {}
+      closeSheet();
+      if (shared) paint(cur); else render();
+    });
+  }
+  addBtn('إرسال للزائر', () => { closeSheet(); sendCase(p); });
+  $('#modalTitle').textContent = 'ملف الزيارة';
+  const host = $('#modalBody');
+  host.innerHTML = '';
+  host.appendChild(body);
+  const act = $('#modalAct');
+  act.innerHTML = '';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.textContent = 'إغلاق';
+  close.onclick = () => closeSheet();
+  act.appendChild(close);
+  $('#modal').hidden = false;
+}
+async function sendCase(p){
+  const key = caseKey(p);
+  let rec = null;
+  try { rec = await dbGet(key); } catch (e) {}
+  const ans = await askForm('إرسال للزائر', '<label>صلاحية الملف<select id="dur"><option value="0" selected>بدون انتهاء</option><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24">24 ساعة</option></select></label><label>كلمة المرور<input id="pw" type="password" autocomplete="off"></label>', 'إرسال');
+  if (!ans) return;
+  if (!ans.password || !String(ans.password).trim()) { await notice('أدخل كلمة المرور'); return; }
+  const hours = +ans.dur || 0;
+  const expiresAt = hours ? Date.now() + hours * 3600000 : null;
+  const base = {
+    key,
+    name: (rec && rec.name) || p.title || '',
+    phone: (rec && rec.phone) || p.phone || '',
+    hood: (rec && rec.hood) || p.hood || '',
+    zip: rec && rec.zip ? rec.zip : null,
+    zipName: (rec && rec.zipName) || '',
+    notes: (rec && rec.notes) || (p.notes || []).slice(),
+    expiresAt: null,
+    updated: Date.now()
+  };
+  let blob;
+  try { blob = await exportCaseFile(base, ans.password, expiresAt); }
+  catch (e) { await notice('تعذر إنشاء الملف'); return; }
+  const file = new File([blob], 'visit.case', {type: 'application/octet-stream'});
+  if (typeof navigator.canShare === 'function' && typeof navigator.share === 'function') {
+    try {
+      if (navigator.canShare({files: [file]})) { await navigator.share({files: [file]}); return; }
+    } catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  const url = URL.createObjectURL(blob);
+  a.href = url;
+  a.download = 'visit.case';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+async function importPicked(file){
+  let text;
+  try { text = await file.text(); }
+  catch (e) { await notice('تعذر قراءة الملف'); return; }
+  let err = '';
+  while (true) {
+    const ans = await askForm('استيراد ملف', (err ? '<p class="err">' + esc(err) + '</p>' : '') + '<label>كلمة المرور<input id="pw" type="password" autocomplete="off"></label>', 'استيراد');
+    if (!ans) return;
+    if (!ans.password) { err = 'أدخل كلمة المرور'; continue; }
+    try {
+      await importCaseText(text, ans.password);
+      await notice('تم حفظ الملف على هذا الجهاز');
+      if (shared) paint(cur); else render();
+      return;
+    } catch (e) {
+      if (e && e.message === 'badpass') { err = 'كلمة المرور غير صحيحة'; continue; }
+      if (e && e.message === 'expired') {
+        await notice('انتهت صلاحية الملف');
+        if (shared) paint(cur); else render();
+        return;
+      }
+      await notice('تعذر قراءة الملف');
+      return;
+    }
+  }
+}
+function copyText(){
+  const t = cur.map((p, i) => {
+    const phones = (p.phones && p.phones.length ? p.phones : (p.phone ? [p.phone] : [])).join(' / ');
+    return (i + 1) + '. ' + p.title + (p.person ? ' - ' + p.person : '') + (phones ? '\n' + phones : '') + (p.hood ? '\n' + p.hood : '') + (p.notes.length ? '\n(' + p.notes.join(' / ') + ')' : '');
+  }).join('\n\n');
+  const fb = () => { const x = document.createElement('textarea'); x.value = t; document.body.appendChild(x); x.select(); try { document.execCommand('copy'); } catch (e) {} x.remove(); };
+  try { navigator.clipboard.writeText(t).catch(fb); } catch (e) { fb(); }
+  const b = $('#cp'); if (b) { b.textContent = 'تم النسخ'; setTimeout(() => { if ($('#cp')) $('#cp').textContent = 'نسخ القائمة'; }, 1500); }
+}
+out.addEventListener('click', e => {
+  if (e.target.id === 'cp') copyText();
+  if (e.target.id === 'sh') shareLink();
+  const fb = e.target.closest && e.target.closest('.filebtn');
+  if (fb) openCasePanel(+fb.dataset.i);
 });
-ta.addEventListener('input',render);
-$('#mode').addEventListener('change',render);
-$('#skip').addEventListener('change',render);
-$('#clr').addEventListener('click',()=>{ta.value='';done={};LS.set('done','{}');render();ta.focus()});
-$('#fresh').addEventListener('click',()=>{history.replaceState(null,'',location.pathname+location.search);setShared(false);render();ta.focus()});
-window.addEventListener('hashchange',()=>{applyHash()});
-ta.value=LS.get('txt')||'';
-if(sharePayload())applyHash();else render();
+out.addEventListener('change', e => {
+  const k = e.target.dataset && e.target.dataset.k;
+  if (!k) return;
+  if (e.target.checked) done[k] = 1; else delete done[k];
+  LS.set('done', JSON.stringify(done));
+  e.target.closest('li').classList.toggle('done', e.target.checked);
+});
+ta.addEventListener('input', render);
+$('#mode').addEventListener('change', render);
+$('#skip').addEventListener('change', render);
+$('#clr').addEventListener('click', () => { ta.value = ''; done = {}; LS.set('done', '{}'); render(); ta.focus(); });
+$('#fresh').addEventListener('click', () => { clearHash(); stopRemain(); setShared(false); render(); ta.focus(); });
+$('#imp').addEventListener('click', () => { $('#casePick').click(); });
+$('#casePick').addEventListener('change', async () => {
+  const f = $('#casePick').files && $('#casePick').files[0];
+  $('#casePick').value = '';
+  if (f) importPicked(f);
+});
+$('#zipPick').addEventListener('change', async () => {
+  const f = $('#zipPick').files && $('#zipPick').files[0];
+  $('#zipPick').value = '';
+  const i = pendingIndex;
+  if (!f || i < 0 || !cur[i]) return;
+  try { await saveZipFor(cur[i], f); }
+  catch (e) { await notice('تعذر حفظ الملف'); return; }
+  if (shared) paint(cur); else render();
+  openCasePanel(i);
+});
+function isZipFile(f){ return !!f && (/\.zip$/i.test(f.name) || f.type === 'application/zip' || f.type === 'application/x-zip-compressed'); }
+function isCaseFile(f){ return !!f && /\.case$/i.test(f.name); }
+function hasDragFiles(e){
+  const types = e.dataTransfer && e.dataTransfer.types;
+  return types && [...types].indexOf('Files') >= 0;
+}
+function clearDrop(){ document.querySelectorAll('.drop').forEach(el => el.classList.remove('drop')); }
+document.addEventListener('dragover', e => {
+  if (!hasDragFiles(e)) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  clearDrop();
+  if (!$('#view').hidden) return;
+  const card = e.target.closest && e.target.closest('#out li');
+  if (card) { card.classList.add('drop'); return; }
+  if (e.target.closest && e.target.closest('.sheet') && $('#modalTitle').textContent === 'ملف الزيارة') $('#modal .sheet').classList.add('drop');
+}, true);
+window.addEventListener('dragleave', e => { if (!e.relatedTarget) clearDrop(); });
+document.addEventListener('drop', async e => {
+  if (!hasDragFiles(e)) return;
+  e.preventDefault();
+  const card = document.querySelector('#out li.drop');
+  const onCase = !!document.querySelector('.sheet.drop');
+  clearDrop();
+  if (!$('#view').hidden) return;
+  const files = [...(e.dataTransfer.files || [])];
+  const zip = files.find(isZipFile);
+  const cas = files.find(isCaseFile);
+  let i = -1;
+  if (zip && card) i = [...card.parentNode.children].indexOf(card);
+  else if (zip && onCase) i = panelIndex;
+  try {
+    if (zip && i >= 0 && cur[i]) {
+      await saveZipFor(cur[i], zip);
+      if (shared) paint(cur); else render();
+      openCasePanel(i);
+      return;
+    }
+    if (cas) { importPicked(cas); return; }
+    if (zip) await notice('أسقط ملف zip على بطاقة الزيارة');
+  } catch (err) { await notice('تعذر حفظ الملف'); }
+}, true);
+$('#vclose').addEventListener('click', closeViewer);
+$('#view').addEventListener('contextmenu', e => e.preventDefault());
+$('#view').addEventListener('dragstart', e => e.preventDefault());
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (!$('#view').hidden) { closeViewer(); return; }
+  if ($('#modal').hidden) return;
+  if (formResolve) { const r = formResolve; formResolve = null; closeSheet(); r(null); }
+  else closeSheet();
+});
+window.addEventListener('hashchange', () => { applyHash(); });
+ta.value = LS.get('txt') || '';
+loadZipKeys().then(() => { if (sharePayload()) applyHash(); else render(); });
+
 </script>
 </body>
 </html>
