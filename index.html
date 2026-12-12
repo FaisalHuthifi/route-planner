@@ -248,17 +248,7 @@ async function encodeRoute(list, opt){
     flag = 'z';
     bytes = await deflateRaw(raw);
   }
-  const password = opt.password ? String(opt.password) : '';
-  if (!password) return flag + bytesToB64url(bytes);
-  const plain = new Uint8Array(1 + bytes.length);
-  plain[0] = flag.charCodeAt(0);
-  plain.set(bytes, 1);
-  const enc = await encryptBytes(plain, password);
-  const packed = new Uint8Array(28 + enc.ct.length);
-  packed.set(enc.salt, 0);
-  packed.set(enc.iv, 16);
-  packed.set(enc.ct, 28);
-  return 'e' + bytesToB64url(packed);
+  return flag + bytesToB64url(bytes);
 }
 function rowsToStops(rows){
   if (!Array.isArray(rows)) throw new Error('rows');
@@ -284,20 +274,9 @@ async function decodePacked(flag, bytes){
   } else if (flag !== 'u') throw new Error('flag');
   return unpackRoute(JSON.parse(new TextDecoder().decode(bytes)));
 }
-async function decodeRoute(payload, password){
+async function decodeRoute(payload){
   if (!payload || payload.length < 2) throw new Error('short');
-  const flag = payload[0];
-  if (flag === 'e') {
-    if (!password) throw new Error('badpass');
-    const packed = b64urlToBytes(payload.slice(1));
-    if (packed.length < 29) throw new Error('short');
-    let plain;
-    try { plain = await decryptBytes(packed.subarray(28), password, packed.subarray(0, 16), packed.subarray(16, 28)); }
-    catch (e) { throw new Error('badpass'); }
-    if (!plain.length) throw new Error('badpass');
-    return decodePacked(String.fromCharCode(plain[0]), plain.subarray(1));
-  }
-  return decodePacked(flag, b64urlToBytes(payload.slice(1)));
+  return decodePacked(payload[0], b64urlToBytes(payload.slice(1)));
 }
 function bytesToB64(bytes){
   let bin = '';
@@ -309,27 +288,6 @@ function b64ToBytes(s){
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
-}
-async function deriveKey(password, salt){
-  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    {name: 'PBKDF2', salt, iterations: 200000, hash: 'SHA-256'},
-    base,
-    {name: 'AES-GCM', length: 256},
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-async function encryptBytes(plain, password){
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey(password, salt);
-  const ct = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, key, plain));
-  return {salt, iv, ct};
-}
-async function decryptBytes(ct, password, salt, iv){
-  const key = await deriveKey(password, salt);
-  return new Uint8Array(await crypto.subtle.decrypt({name: 'AES-GCM', iv}, key, ct));
 }
 function caseKey(p){
   const ph = normPhone(p.phone || '');
@@ -485,7 +443,7 @@ function formatSize(n){
 }
 function packageFormHtml(size){
   const warn = size > 50 * 1048576 ? '<p class="err">الحجم أكبر من 50 ميغابايت</p>' : '';
-  return warn + '<p class="m">حجم الملفات: ' + formatSize(size) + '</p><label>مدة الحزمة<select id="dur"><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24" selected>24 ساعة</option><option value="72">3 أيام</option></select></label><label>كلمة المرور<input id="pw" type="password" autocomplete="off"></label>';
+  return warn + '<p class="m">حجم الملفات: ' + formatSize(size) + '</p><label>مدة الحزمة<select id="dur"><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24" selected>24 ساعة</option><option value="72">3 أيام</option></select></label>';
 }
 async function packageZipBytes(list){
   let n = 0;
@@ -528,14 +486,11 @@ async function buildPackagePlain(list, expiresAt){
   for (const part of parts) { out.set(part, p); p += part.length; }
   return out;
 }
-async function exportRoutePackage(list, password, expiresAt){
+async function exportRoutePackage(list, expiresAt){
   const plain = await buildPackagePlain(list, expiresAt);
-  const enc = await encryptBytes(plain, password);
-  const file = new Uint8Array(4 + 16 + 12 + enc.ct.length);
-  file.set(new TextEncoder().encode('RPK1'), 0);
-  file.set(enc.salt, 4);
-  file.set(enc.iv, 20);
-  file.set(enc.ct, 32);
+  const file = new Uint8Array(4 + plain.length);
+  file.set(new TextEncoder().encode('RPK2'), 0);
+  file.set(plain, 4);
   return new Blob([file], {type: 'application/octet-stream'});
 }
 function parsePackagePlain(plain){
@@ -557,18 +512,16 @@ function parsePackagePlain(plain){
   });
   return {header, zips};
 }
-async function decryptRoutePackage(bytes, password){
-  if (!bytes || bytes.length < 33) throw new Error('badfile');
+function readRoutePackage(bytes){
+  if (!bytes || bytes.length < 8) throw new Error('badfile');
   let magic = '';
   try { magic = new TextDecoder().decode(bytes.subarray(0, 4)); } catch (e) { throw new Error('badfile'); }
-  if (magic !== 'RPK1') throw new Error('badfile');
-  let plain;
-  try { plain = await decryptBytes(bytes.subarray(32), password, bytes.subarray(4, 20), bytes.subarray(20, 32)); }
-  catch (e) { throw new Error('badpass'); }
-  return parsePackagePlain(plain);
+  if (magic === 'RPK1') throw new Error('old');
+  if (magic !== 'RPK2') throw new Error('badfile');
+  return parsePackagePlain(bytes.subarray(4));
 }
-async function importRoutePackage(bytes, password){
-  const opened = await decryptRoutePackage(bytes, password);
+async function importRoutePackage(bytes){
+  const opened = readRoutePackage(bytes);
   if (Date.now() > +opened.header.expiresAt) throw new Error('expired');
   try { await deleteStoredPackage(); } catch (e) {}
   const caseKeys = [];
@@ -608,29 +561,22 @@ async function importRoutePackage(bytes, password){
   await persistStore();
   return true;
 }
-async function exportCaseFile(rec, password, expiresAt){
+async function exportCaseFile(rec, expiresAt){
   const zipB64 = rec.zip ? bytesToB64(new Uint8Array(await rec.zip.arrayBuffer())) : null;
   const payload = {
+    magic: 'RVCASE', v: 2,
     key: rec.key, name: rec.name || '', phone: rec.phone || '', hood: rec.hood || '',
     zipName: rec.zipName || '', notes: rec.notes || [], expiresAt: expiresAt == null ? null : expiresAt, zip: zipB64
   };
-  const enc = await encryptBytes(new TextEncoder().encode(JSON.stringify(payload)), password);
-  const header = JSON.stringify({magic: 'RVCASE', v: 1, salt: bytesToB64(enc.salt), iv: bytesToB64(enc.iv)});
-  return new Blob([header + '\n' + bytesToB64(enc.ct)], {type: 'application/octet-stream'});
+  return new Blob([JSON.stringify(payload)], {type: 'application/octet-stream'});
 }
-async function importCaseText(text, password){
-  const nl = String(text).indexOf('\n');
-  if (nl < 0) throw new Error('badfile');
-  let header;
-  try { header = JSON.parse(text.slice(0, nl).replace(/\r$/, '')); }
-  catch (e) { throw new Error('badfile'); }
-  if (!header || header.magic !== 'RVCASE' || header.v !== 1) throw new Error('badfile');
-  let plain;
-  try { plain = await decryptBytes(b64ToBytes(text.slice(nl + 1).replace(/\s+/g, '')), password, b64ToBytes(header.salt), b64ToBytes(header.iv)); }
-  catch (e) { throw new Error('badpass'); }
+async function importCaseText(text){
   let data;
-  try { data = JSON.parse(new TextDecoder().decode(plain)); }
+  try { data = JSON.parse(String(text).replace(/^\uFEFF/, '').trim()); }
   catch (e) { throw new Error('badfile'); }
+  if (!data || data.magic !== 'RVCASE') throw new Error('badfile');
+  if (data.v === 1 || data.salt || data.iv) throw new Error('old');
+  if (data.v !== 2) throw new Error('badfile');
   if (data.expiresAt && Date.now() > data.expiresAt) {
     if (data.key) {
       try { await dbDel(String(data.key)); } catch (e) {}
@@ -729,7 +675,7 @@ function mimeOf(name){
 }
 function zipErrorText(code){
   if (code === 'zip64') return 'صيغة zip64 غير مدعومة';
-  if (code === 'encrypted') return 'الملف المضغوط محمي بكلمة مرور';
+  if (code === 'encrypted') return 'الملف المضغوط محمي ولا يمكن عرضه';
   return 'تعذر قراءة الملف المضغوط';
 }
 function trackUrl(u){ blobUrls.push(u); return u; }
@@ -861,14 +807,14 @@ function askForm(title, html, okLabel){
     };
     cancel.onclick = () => finish(null);
     ok.onclick = () => {
-      const dur = $('#dur'), pw = $('#pw');
-      finish({dur: dur ? dur.value : '', password: pw ? pw.value : ''});
+      const dur = $('#dur');
+      finish({dur: dur ? dur.value : ''});
     };
     act.appendChild(cancel);
     act.appendChild(ok);
     $('#modal').hidden = false;
-    const pw = $('#pw');
-    if (pw) setTimeout(() => pw.focus(), 0);
+    const dur = $('#dur');
+    if (dur) setTimeout(() => dur.focus(), 0);
   });
 }
 function notice(text){
@@ -948,35 +894,23 @@ async function applyHash(){
   const payload = sharePayload();
   stopRemain();
   if (!payload) { setShared(false); render(); return; }
-  let password = '', err = '';
-  while (true) {
-    if (payload[0] === 'e') {
-      const ans = await askForm('كلمة المرور', (err ? '<p class="err">' + esc(err) + '</p>' : '') + '<label>كلمة المرور<input id="pw" type="password" autocomplete="off"></label>', 'فتح');
-      if (gen !== hashGen) return;
-      if (!ans) { clearHash(); setShared(false); render(); return; }
-      password = ans.password || '';
-    }
-    try {
-      const decoded = await decodeRoute(payload, password);
-      if (gen !== hashGen) return;
-      if (decoded.exp && Date.now() > decoded.exp) {
-        clearHash();
-        setShared(false);
-        cur = [];
-        out.innerHTML = '<div class="msg">انتهت صلاحية الرابط</div>';
-        return;
-      }
-      setShared(true);
-      startRemain(decoded.exp);
-      showView(decoded.stops);
-      return;
-    } catch (e) {
-      if (gen !== hashGen) return;
-      if (payload[0] === 'e' && e && e.message === 'badpass') { err = 'كلمة المرور غير صحيحة'; continue; }
+  try {
+    const decoded = await decodeRoute(payload);
+    if (gen !== hashGen) return;
+    if (decoded.exp && Date.now() > decoded.exp) {
+      clearHash();
       setShared(false);
-      render();
+      cur = [];
+      out.innerHTML = '<div class="msg">انتهت صلاحية الرابط</div>';
       return;
     }
+    setShared(true);
+    startRemain(decoded.exp);
+    showView(decoded.stops);
+  } catch (e) {
+    if (gen !== hashGen) return;
+    setShared(false);
+    render();
   }
 }
 function orderedCopy(src, mode){
@@ -1035,12 +969,12 @@ function copyUrl(url){
 }
 async function shareLink(){
   if (!cur.length) return;
-  const ans = await askForm('مشاركة المسار', '<label>مدة الرابط<select id="dur"><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24">24 ساعة</option><option value="0" selected>بدون انتهاء</option></select></label><label>كلمة المرور (اختياري)<input id="pw" type="password" autocomplete="off"></label>', 'إنشاء الرابط');
+  const ans = await askForm('مشاركة المسار', '<label>مدة الرابط<select id="dur"><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24">24 ساعة</option><option value="0" selected>بدون انتهاء</option></select></label>', 'إنشاء الرابط');
   if (!ans) return;
   const hours = +ans.dur || 0;
   const exp = hours ? Date.now() + hours * 3600000 : null;
   let payload;
-  try { payload = await encodeRoute(cur, {exp, password: ans.password || ''}); }
+  try { payload = await encodeRoute(cur, {exp}); }
   catch (e) { return; }
   const url = location.href.split('#')[0] + '#r=' + payload;
   if (typeof navigator.share === 'function') {
@@ -1138,9 +1072,8 @@ async function sendCase(p){
   const key = caseKey(p);
   let rec = null;
   try { rec = await dbGet(key); } catch (e) {}
-  const ans = await askForm('إرسال للزائر', '<label>صلاحية الملف<select id="dur"><option value="0" selected>بدون انتهاء</option><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24">24 ساعة</option></select></label><label>كلمة المرور<input id="pw" type="password" autocomplete="off"></label>', 'إرسال');
+  const ans = await askForm('إرسال للزائر', '<label>صلاحية الملف<select id="dur"><option value="0" selected>بدون انتهاء</option><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24">24 ساعة</option></select></label>', 'إرسال');
   if (!ans) return;
-  if (!ans.password || !String(ans.password).trim()) { await notice('أدخل كلمة المرور'); return; }
   const hours = +ans.dur || 0;
   const expiresAt = hours ? Date.now() + hours * 3600000 : null;
   const base = {
@@ -1155,7 +1088,7 @@ async function sendCase(p){
     updated: Date.now()
   };
   let blob;
-  try { blob = await exportCaseFile(base, ans.password, expiresAt); }
+  try { blob = await exportCaseFile(base, expiresAt); }
   catch (e) { await notice('تعذر إنشاء الملف'); return; }
   const file = new File([blob], 'visit.case', {type: 'application/octet-stream'});
   if (typeof navigator.canShare === 'function' && typeof navigator.share === 'function') {
@@ -1176,26 +1109,18 @@ async function importPicked(file){
   let text;
   try { text = await file.text(); }
   catch (e) { await notice('تعذر قراءة الملف'); return; }
-  let err = '';
-  while (true) {
-    const ans = await askForm('استيراد ملف', (err ? '<p class="err">' + esc(err) + '</p>' : '') + '<label>كلمة المرور<input id="pw" type="password" autocomplete="off"></label>', 'استيراد');
-    if (!ans) return;
-    if (!ans.password) { err = 'أدخل كلمة المرور'; continue; }
-    try {
-      await importCaseText(text, ans.password);
-      await notice('تم حفظ الملف على هذا الجهاز');
+  try {
+    await importCaseText(text);
+    await notice('تم حفظ الملف على هذا الجهاز');
+    if (shared) paint(cur); else render();
+  } catch (e) {
+    if (e && e.message === 'expired') {
+      await notice('انتهت صلاحية الملف');
       if (shared) paint(cur); else render();
       return;
-    } catch (e) {
-      if (e && e.message === 'badpass') { err = 'كلمة المرور غير صحيحة'; continue; }
-      if (e && e.message === 'expired') {
-        await notice('انتهت صلاحية الملف');
-        if (shared) paint(cur); else render();
-        return;
-      }
-      await notice('تعذر قراءة الملف');
-      return;
     }
+    if (e && e.message === 'old') { await notice('هذا ملف قديم وغير مدعوم، اطلب ملفاً جديداً'); return; }
+    await notice('تعذر قراءة الملف');
   }
 }
 function copyText(){
@@ -1337,10 +1262,9 @@ async function sendPackage(){
   try { size = await packageZipBytes(cur); } catch (e) {}
   const ans = await askForm('إرسال الحزمة', packageFormHtml(size), 'إنشاء الحزمة');
   if (!ans) return;
-  if (!ans.password || String(ans.password).length < 6) { await notice('كلمة المرور يجب أن تكون 6 أحرف على الأقل'); return; }
   const hours = +ans.dur || 24;
   let blob;
-  try { blob = await exportRoutePackage(cur, ans.password, Date.now() + hours * 3600000); }
+  try { blob = await exportRoutePackage(cur, Date.now() + hours * 3600000); }
   catch (e) { await notice('تعذر إنشاء الحزمة'); return; }
   const file = new File([blob], routeFileName(), {type: 'application/octet-stream'});
   if (typeof navigator.canShare === 'function' && typeof navigator.share === 'function') {
@@ -1363,23 +1287,16 @@ async function openPickedPackage(file){
   catch (e) { await notice('تعذر قراءة الملف'); return; }
   let magic = '';
   try { magic = new TextDecoder().decode(bytes.subarray(0, 4)); } catch (e) {}
-  if (magic !== 'RPK1') { await notice('هذا الملف ليس حزمة مسار'); return; }
-  let err = '';
-  while (true) {
-    const ans = await askForm('فتح حزمة', (err ? '<p class="err">' + esc(err) + '</p>' : '') + '<label>كلمة المرور<input id="pw" type="password" autocomplete="off"></label>', 'فتح');
-    if (!ans) return;
-    if (!ans.password) { err = 'أدخل كلمة المرور'; continue; }
-    try {
-      await importRoutePackage(bytes, ans.password);
-      const pkg = await pkgGet();
-      await enterPackage(pkg);
-      return;
-    } catch (e) {
-      if (e && e.message === 'badpass') { err = 'كلمة المرور غير صحيحة أو الملف تالف'; continue; }
-      if (e && e.message === 'expired') { await notice('انتهت صلاحية الحزمة'); return; }
-      await notice('تعذر قراءة الملف');
-      return;
-    }
+  if (magic === 'RPK1') { await notice('هذا ملف قديم محمي بكلمة مرور وغير مدعوم، اطلب حزمة جديدة'); return; }
+  if (magic !== 'RPK2') { await notice('هذا الملف ليس حزمة مسار'); return; }
+  try {
+    await importRoutePackage(bytes);
+    const pkg = await pkgGet();
+    await enterPackage(pkg);
+  } catch (e) {
+    if (e && e.message === 'expired') { await notice('انتهت صلاحية الحزمة'); return; }
+    if (e && e.message === 'old') { await notice('هذا ملف قديم محمي بكلمة مرور وغير مدعوم، اطلب حزمة جديدة'); return; }
+    await notice('تعذر قراءة الملف');
   }
 }
 function isZipFile(f){ return !!f && (/\.zip$/i.test(f.name) || f.type === 'application/zip' || f.type === 'application/x-zip-compressed'); }
