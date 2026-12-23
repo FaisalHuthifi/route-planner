@@ -442,7 +442,7 @@ function formatSize(n){
   return (n / 1048576).toFixed(1) + ' م.ب';
 }
 function packageFormHtml(size){
-  const warn = size > 50 * 1048576 ? '<p class="err">الحجم أكبر من 50 ميغابايت</p>' : '';
+  const warn = size > 200 * 1048576 ? '<p class="err">الحجم أكبر من 200 ميغابايت</p>' : '';
   return warn + '<p class="m">يصل المسار مع الملفات المرفقة. حجم الملفات: ' + formatSize(size) + '</p><label>مدة الصلاحية<select id="dur"><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24" selected>24 ساعة</option><option value="72">3 أيام</option><option value="0">بدون انتهاء</option></select></label>';
 }
 async function packageZipBytes(list){
@@ -455,7 +455,7 @@ async function packageZipBytes(list){
   }
   return n;
 }
-async function buildPackagePlain(list, expiresAt){
+async function exportRoutePackage(list, expiresAt){
   const stops = rowsOf(list);
   const cases = [];
   const parts = [];
@@ -464,7 +464,7 @@ async function buildPackagePlain(list, expiresAt){
     let rec = null;
     try { rec = await dbGet(caseKey(list[i])); } catch (e) {}
     if (!rec || !rec.zip) continue;
-    const bytes = new Uint8Array(await rec.zip.arrayBuffer());
+    const length = rec.zip.size || 0;
     cases.push({
       i,
       name: rec.name || list[i].title || '',
@@ -473,25 +473,17 @@ async function buildPackagePlain(list, expiresAt){
       notes: rec.notes || [],
       zipName: rec.zipName || 'file.zip',
       offset,
-      length: bytes.length
+      length
     });
-    parts.push(bytes);
-    offset += bytes.length;
+    parts.push(rec.zip);
+    offset += length;
   }
   const header = new TextEncoder().encode(JSON.stringify({v: 1, expiresAt, stops, cases}));
-  const out = new Uint8Array(4 + header.length + offset);
-  writeU32be(out, 0, header.length);
-  out.set(header, 4);
-  let p = 4 + header.length;
-  for (const part of parts) { out.set(part, p); p += part.length; }
-  return out;
-}
-async function exportRoutePackage(list, expiresAt){
-  const plain = await buildPackagePlain(list, expiresAt);
-  const file = new Uint8Array(4 + plain.length);
-  file.set(new TextEncoder().encode('RPK2'), 0);
-  file.set(plain, 4);
-  return new Blob([file], {type: 'application/octet-stream'});
+  const head = new Uint8Array(8 + header.length);
+  head.set(new TextEncoder().encode('RPK2'), 0);
+  writeU32be(head, 4, header.length);
+  head.set(header, 8);
+  return new Blob([head, ...parts], {type: 'application/octet-stream'});
 }
 function parsePackagePlain(plain){
   if (!plain || plain.length < 6) throw new Error('badfile');
@@ -510,7 +502,7 @@ function parsePackagePlain(plain){
     const off = zipStart + (+c.offset || 0);
     const end = off + (+c.length || 0);
     if (off < zipStart || end > plain.length || end < off) throw new Error('badfile');
-    return plain.slice(off, end);
+    return plain.subarray(off, end);
   });
   return {header, zips};
 }
@@ -522,22 +514,26 @@ function readRoutePackage(bytes){
   if (magic !== 'RPK2') throw new Error('badfile');
   return parsePackagePlain(bytes.subarray(4));
 }
-async function importRoutePackage(bytes){
+async function importRoutePackage(bytes, file){
   const opened = readRoutePackage(bytes);
   if (opened.header.expiresAt && Date.now() > +opened.header.expiresAt) throw new Error('expired');
   try { await deleteStoredPackage(); } catch (e) {}
   const caseKeys = [];
   const files = [];
+  const zipStart = 8 + readU32be(bytes, 4);
   try {
     for (let n = 0; n < opened.header.cases.length; n++) {
       const c = opened.header.cases[n];
       const key = 'pkg:current:' + n;
+      const off = zipStart + (+c.offset || 0);
+      const end = off + (+c.length || 0);
+      const zip = file && typeof file.slice === 'function' && end <= file.size ? file.slice(off, end) : new Blob([opened.zips[n]]);
       await dbPut({
         key,
         name: c.name || '',
         phone: c.phone || '',
         hood: c.hood || '',
-        zip: new Blob([opened.zips[n]]),
+        zip,
         zipName: c.zipName || '',
         notes: Array.isArray(c.notes) ? c.notes.map(x => String(x)) : [],
         expiresAt: null,
@@ -1107,14 +1103,42 @@ async function importCasePayload(text){
     await notice('هذا الملف ليس مساراً مرسلاً ولا ملف زيارة');
   }
 }
+function readWithReader(file){
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result));
+    reader.onerror = () => reject(reader.error || new Error('read'));
+    reader.readAsArrayBuffer(file);
+  });
+}
+async function readFileBytes(file){
+  if (file && typeof file.arrayBuffer === 'function') {
+    try { return new Uint8Array(await file.arrayBuffer()); } catch (e) {}
+  }
+  try { return await readWithReader(file); } catch (e) {}
+  const size = file && file.size || 0;
+  if (!size || typeof file.slice !== 'function') throw new Error('read');
+  const out = new Uint8Array(size);
+  const step = 2 * 1048576;
+  for (let off = 0; off < size; off += step) {
+    const part = file.slice(off, Math.min(size, off + step));
+    let chunk;
+    try { chunk = new Uint8Array(await part.arrayBuffer()); }
+    catch (e) { chunk = await readWithReader(part); }
+    if (chunk.length !== part.size) throw new Error('read');
+    out.set(chunk, off);
+  }
+  return out;
+}
 async function openAnyFile(file){
   let bytes;
-  try { bytes = new Uint8Array(await file.arrayBuffer()); }
+  try { bytes = await readFileBytes(file); }
   catch (e) { await notice('تعذر قراءة الملف'); return; }
   let magic = '';
   try { magic = new TextDecoder().decode(bytes.subarray(0, 4)); } catch (e) {}
-  if (magic === 'RPK1' || magic === 'RPK2') { await openRouteBytes(bytes); return; }
-  await importCasePayload(new TextDecoder().decode(bytes));
+  if (magic === 'RPK1' || magic === 'RPK2') { await openRouteBytes(bytes, file); return; }
+  try { await importCasePayload(new TextDecoder().decode(bytes)); }
+  catch (e) { await notice('هذا الملف ليس مساراً مرسلاً ولا ملف زيارة'); }
 }
 function copyText(){
   const t = cur.map((p, i) => {
@@ -1276,17 +1300,17 @@ async function sendPackage(){
 }
 async function openPickedPackage(file){
   let bytes;
-  try { bytes = new Uint8Array(await file.arrayBuffer()); }
+  try { bytes = await readFileBytes(file); }
   catch (e) { await notice('تعذر قراءة الملف'); return; }
-  await openRouteBytes(bytes);
+  await openRouteBytes(bytes, file);
 }
-async function openRouteBytes(bytes){
+async function openRouteBytes(bytes, file){
   let magic = '';
   try { magic = new TextDecoder().decode(bytes.subarray(0, 4)); } catch (e) {}
   if (magic === 'RPK1') { await notice('هذا ملف قديم محمي بكلمة مرور وغير مدعوم، اطلب ملفاً جديداً'); return; }
   if (magic !== 'RPK2') { await notice('هذا الملف ليس مساراً مرسلاً'); return; }
   try {
-    await importRoutePackage(bytes);
+    await importRoutePackage(bytes, file);
     const pkg = await pkgGet();
     await enterPackage(pkg);
   } catch (e) {
