@@ -70,11 +70,10 @@ pre.viewtext{white-space:pre-wrap;word-break:break-word;background:var(--card);b
 </select>
 <label><input type="checkbox" id="skip"> تخطي اللي عليه ملاحظة (مغلق / سبق الزيارة)</label>
 <button id="clr" type="button">مسح</button>
-<button id="imp" type="button">استيراد ملف</button>
-<button id="pkgOpen" type="button">فتح المسار المرسل</button>
+<button id="imp" type="button">فتح ملف</button>
 </div>
 <input id="zipPick" type="file" accept=".zip" hidden>
-<input id="casePick" type="file" accept=".case" hidden>
+<input id="casePick" type="file" hidden>
 <input id="pkgPick" type="file" hidden>
 <div id="banner" class="banner" hidden>
 <p>هذا مسار أُرسل إليك<span id="remain"></span></p>
@@ -1091,6 +1090,9 @@ async function importPicked(file){
   let text;
   try { text = await file.text(); }
   catch (e) { await notice('تعذر قراءة الملف'); return; }
+  await importCasePayload(text);
+}
+async function importCasePayload(text){
   try {
     await importCaseText(text);
     await notice('تم حفظ الملف على هذا الجهاز');
@@ -1102,8 +1104,17 @@ async function importPicked(file){
       return;
     }
     if (e && e.message === 'old') { await notice('هذا ملف قديم وغير مدعوم، اطلب ملفاً جديداً'); return; }
-    await notice('تعذر قراءة الملف');
+    await notice('هذا الملف ليس مساراً مرسلاً ولا ملف زيارة');
   }
+}
+async function openAnyFile(file){
+  let bytes;
+  try { bytes = new Uint8Array(await file.arrayBuffer()); }
+  catch (e) { await notice('تعذر قراءة الملف'); return; }
+  let magic = '';
+  try { magic = new TextDecoder().decode(bytes.subarray(0, 4)); } catch (e) {}
+  if (magic === 'RPK1' || magic === 'RPK2') { await openRouteBytes(bytes); return; }
+  await importCasePayload(new TextDecoder().decode(bytes));
 }
 function copyText(){
   const t = cur.map((p, i) => {
@@ -1143,8 +1154,9 @@ $('#fresh').addEventListener('click', () => { clearHash(); stopRemain(); setShar
 $('#imp').addEventListener('click', () => { $('#casePick').click(); });
 $('#casePick').addEventListener('change', async () => {
   const f = $('#casePick').files && $('#casePick').files[0];
-  $('#casePick').value = '';
-  if (f) importPicked(f);
+  if (!f) return;
+  try { await openAnyFile(f); }
+  finally { $('#casePick').value = ''; }
 });
 $('#zipPick').addEventListener('change', async () => {
   const f = $('#zipPick').files && $('#zipPick').files[0];
@@ -1266,6 +1278,9 @@ async function openPickedPackage(file){
   let bytes;
   try { bytes = new Uint8Array(await file.arrayBuffer()); }
   catch (e) { await notice('تعذر قراءة الملف'); return; }
+  await openRouteBytes(bytes);
+}
+async function openRouteBytes(bytes){
   let magic = '';
   try { magic = new TextDecoder().decode(bytes.subarray(0, 4)); } catch (e) {}
   if (magic === 'RPK1') { await notice('هذا ملف قديم محمي بكلمة مرور وغير مدعوم، اطلب ملفاً جديداً'); return; }
@@ -1319,9 +1334,8 @@ document.addEventListener('drop', async e => {
       openCasePanel(i);
       return;
     }
-    if (cas) { importPicked(cas); return; }
     if (zip) { await notice('أسقط ملف zip على بطاقة الزيارة'); return; }
-    if (files[0]) openPickedPackage(files[0]);
+    if (files[0]) await openAnyFile(files[0]);
   } catch (err) { await notice('تعذر حفظ الملف'); }
 }, true);
 $('#vclose').addEventListener('click', closeViewer);
@@ -1333,12 +1347,6 @@ document.addEventListener('keydown', e => {
   if ($('#modal').hidden) return;
   if (formResolve) { const r = formResolve; formResolve = null; closeSheet(); r(null); }
   else closeSheet();
-});
-$('#pkgOpen').addEventListener('click', () => { $('#pkgPick').click(); });
-$('#pkgPick').addEventListener('change', async () => {
-  const f = $('#pkgPick').files && $('#pkgPick').files[0];
-  $('#pkgPick').value = '';
-  if (f) openPickedPackage(f);
 });
 $('#pkgDel').addEventListener('click', async () => {
   if (!confirm('حذف المسار من جهازي؟')) return;
