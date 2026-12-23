@@ -71,18 +71,18 @@ pre.viewtext{white-space:pre-wrap;word-break:break-word;background:var(--card);b
 <label><input type="checkbox" id="skip"> تخطي اللي عليه ملاحظة (مغلق / سبق الزيارة)</label>
 <button id="clr" type="button">مسح</button>
 <button id="imp" type="button">استيراد ملف</button>
-<button id="pkgOpen" type="button">فتح حزمة</button>
+<button id="pkgOpen" type="button">فتح المسار المرسل</button>
 </div>
 <input id="zipPick" type="file" accept=".zip" hidden>
 <input id="casePick" type="file" accept=".case" hidden>
 <input id="pkgPick" type="file" hidden>
 <div id="banner" class="banner" hidden>
-<p>هذا مسار تمت مشاركته معك<span id="remain"></span></p>
+<p>هذا مسار أُرسل إليك<span id="remain"></span></p>
 <button type="button" id="fresh" class="pri">ابدأ مسار جديد</button>
 </div>
 <div id="pkgBanner" class="banner" hidden>
-<p>حزمة مشاركة معك<span id="pkgRemain"></span></p>
-<button type="button" id="pkgDel">حذف الحزمة من جهازي</button>
+<p>هذا المسار أُرسل إليك<span id="pkgRemain"></span></p>
+<button type="button" id="pkgDel">حذف المسار من جهازي</button>
 </div>
 <div id="out"></div>
 </main>
@@ -209,8 +209,9 @@ function shortest(pts){
 }
 const cc=p=>p.lat.toFixed(6)+','+p.lng.toFixed(6);
 function link(ch,prev){
-  const w=ch.slice(0,-1).map(cc).join('%7C');
-  return 'https://www.google.com/maps/dir/?api=1&travelmode=driving'+(prev?'&origin='+cc(prev):'')+(w?'&waypoints='+w:'')+'&destination='+cc(ch[ch.length-1]);
+  const pts=prev?[prev].concat(ch):ch.slice();
+  if(pts.length<2)return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination='+cc(pts[0]);
+  return 'https://www.google.com/maps/dir/'+pts.map(cc).join('/');
 }
 let cur=[],shared=false,packageMode=false,hashGen=0,formResolve=null,pendingIndex=-1,panelIndex=-1,remainTimer=0,pkgTimer=0,openZip=null;
 let viewSrc=[],viewOrder='orig';
@@ -443,7 +444,7 @@ function formatSize(n){
 }
 function packageFormHtml(size){
   const warn = size > 50 * 1048576 ? '<p class="err">الحجم أكبر من 50 ميغابايت</p>' : '';
-  return warn + '<p class="m">حجم الملفات: ' + formatSize(size) + '</p><label>مدة الحزمة<select id="dur"><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24" selected>24 ساعة</option><option value="72">3 أيام</option></select></label>';
+  return warn + '<p class="m">يصل المسار مع الملفات المرفقة. حجم الملفات: ' + formatSize(size) + '</p><label>مدة الصلاحية<select id="dur"><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24" selected>24 ساعة</option><option value="72">3 أيام</option><option value="0">بدون انتهاء</option></select></label>';
 }
 async function packageZipBytes(list){
   let n = 0;
@@ -500,7 +501,9 @@ function parsePackagePlain(plain){
   let header;
   try { header = JSON.parse(new TextDecoder().decode(plain.subarray(4, 4 + hlen))); }
   catch (e) { throw new Error('badfile'); }
-  if (!header || header.v !== 1 || !Array.isArray(header.stops) || !Number.isFinite(+header.expiresAt)) throw new Error('badfile');
+  if (!header || header.v !== 1 || !Array.isArray(header.stops)) throw new Error('badfile');
+  if (header.expiresAt != null && !Number.isFinite(+header.expiresAt)) throw new Error('badfile');
+  header.expiresAt = header.expiresAt == null ? null : +header.expiresAt;
   const cases = Array.isArray(header.cases) ? header.cases : [];
   header.cases = cases;
   const zipStart = 4 + hlen;
@@ -522,7 +525,7 @@ function readRoutePackage(bytes){
 }
 async function importRoutePackage(bytes){
   const opened = readRoutePackage(bytes);
-  if (Date.now() > +opened.header.expiresAt) throw new Error('expired');
+  if (opened.header.expiresAt && Date.now() > +opened.header.expiresAt) throw new Error('expired');
   try { await deleteStoredPackage(); } catch (e) {}
   const caseKeys = [];
   const files = [];
@@ -547,7 +550,7 @@ async function importRoutePackage(bytes){
     }
     await pkgPut({
       id: 'current',
-      expiresAt: +opened.header.expiresAt,
+      expiresAt: opened.header.expiresAt,
       stops: opened.header.stops,
       files,
       caseKeys,
@@ -934,7 +937,7 @@ function paint(list){
     const ch = cur.slice(i, i + 10);
     h += '<a class="btn pri" target="_blank" rel="noopener" href="' + link(ch, i ? cur[i - 1] : null) + '">افتح المسار ' + (i + 1) + ' إلى ' + (i + ch.length) + '</a>';
   }
-  h += '<button id="cp" type="button">نسخ القائمة</button><button id="sh" type="button" class="pri">مشاركة</button>' + (packageMode ? '' : '<button id="pkgSend" type="button" class="pri">إرسال الحزمة</button>') + '</div><ol>';
+  h += '<button id="cp" type="button">نسخ القائمة</button>' + ((shared || packageMode) ? '' : '<button id="pkgSend" type="button" class="pri">إرسال المسار</button>') + '</div><ol>';
   cur.forEach((p, i) => {
     const phones = p.phones && p.phones.length ? p.phones : (p.phone ? [p.phone] : []);
     const k = cc(p) + phones.join(','), d = done[k];
@@ -961,27 +964,6 @@ function render(){
   if (!pts.length) { cur = []; out.innerHTML = '<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>'; return; }
   const m = $('#mode').value;
   paint(m === 'ns' ? [...pts].sort((a, b) => b.lat - a.lat) : m === 'sn' ? [...pts].sort((a, b) => a.lat - b.lat) : shortest(pts));
-}
-function copyUrl(url){
-  const mark = () => { const b = $('#sh'); if (!b) return; b.textContent = 'تم نسخ الرابط'; setTimeout(() => { if ($('#sh')) $('#sh').textContent = 'مشاركة'; }, 1500); };
-  const fb = () => { const x = document.createElement('textarea'); x.value = url; document.body.appendChild(x); x.select(); try { document.execCommand('copy'); } catch (e) {} x.remove(); mark(); };
-  try { navigator.clipboard.writeText(url).then(mark).catch(fb); } catch (e) { fb(); }
-}
-async function shareLink(){
-  if (!cur.length) return;
-  const ans = await askForm('مشاركة المسار', '<label>مدة الرابط<select id="dur"><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24">24 ساعة</option><option value="0" selected>بدون انتهاء</option></select></label>', 'إنشاء الرابط');
-  if (!ans) return;
-  const hours = +ans.dur || 0;
-  const exp = hours ? Date.now() + hours * 3600000 : null;
-  let payload;
-  try { payload = await encodeRoute(cur, {exp}); }
-  catch (e) { return; }
-  const url = location.href.split('#')[0] + '#r=' + payload;
-  if (typeof navigator.share === 'function') {
-    try { await navigator.share({url}); } catch (e) { if (!e || e.name !== 'AbortError') {} }
-    return;
-  }
-  copyUrl(url);
 }
 async function saveZipFor(p, file){
   const key = caseKey(p);
@@ -1134,7 +1116,6 @@ function copyText(){
 }
 out.addEventListener('click', e => {
   if (e.target.id === 'cp') copyText();
-  if (e.target.id === 'sh') shareLink();
   if (e.target.id === 'pkgSend') sendPackage();
   const fb = e.target.closest && e.target.closest('.filebtn');
   if (fb) {
@@ -1200,7 +1181,7 @@ async function expirePackage(){
   setPackageMode(false);
   try { closeViewer(); } catch (e) {}
   cur = [];
-  out.innerHTML = '<div class="msg">انتهت صلاحية الحزمة</div>';
+  out.innerHTML = '<div class="msg">انتهت صلاحية المسار</div>';
 }
 async function packageExpired(){
   let pkg = null;
@@ -1257,15 +1238,15 @@ function routeFileName(){
   return 'route-' + d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + '.route';
 }
 async function sendPackage(){
-  if (!cur.length || packageMode) return;
+  if (!cur.length || packageMode || shared) return;
   let size = 0;
   try { size = await packageZipBytes(cur); } catch (e) {}
-  const ans = await askForm('إرسال الحزمة', packageFormHtml(size), 'إنشاء الحزمة');
+  const ans = await askForm('إرسال المسار', packageFormHtml(size), 'إرسال');
   if (!ans) return;
-  const hours = +ans.dur || 24;
+  const hours = ans.dur === '0' ? 0 : (+ans.dur || 24);
   let blob;
-  try { blob = await exportRoutePackage(cur, Date.now() + hours * 3600000); }
-  catch (e) { await notice('تعذر إنشاء الحزمة'); return; }
+  try { blob = await exportRoutePackage(cur, hours ? Date.now() + hours * 3600000 : null); }
+  catch (e) { await notice('تعذر إنشاء الملف'); return; }
   const file = new File([blob], routeFileName(), {type: 'application/octet-stream'});
   if (typeof navigator.canShare === 'function' && typeof navigator.share === 'function') {
     try {
@@ -1287,15 +1268,15 @@ async function openPickedPackage(file){
   catch (e) { await notice('تعذر قراءة الملف'); return; }
   let magic = '';
   try { magic = new TextDecoder().decode(bytes.subarray(0, 4)); } catch (e) {}
-  if (magic === 'RPK1') { await notice('هذا ملف قديم محمي بكلمة مرور وغير مدعوم، اطلب حزمة جديدة'); return; }
-  if (magic !== 'RPK2') { await notice('هذا الملف ليس حزمة مسار'); return; }
+  if (magic === 'RPK1') { await notice('هذا ملف قديم محمي بكلمة مرور وغير مدعوم، اطلب ملفاً جديداً'); return; }
+  if (magic !== 'RPK2') { await notice('هذا الملف ليس مساراً مرسلاً'); return; }
   try {
     await importRoutePackage(bytes);
     const pkg = await pkgGet();
     await enterPackage(pkg);
   } catch (e) {
-    if (e && e.message === 'expired') { await notice('انتهت صلاحية الحزمة'); return; }
-    if (e && e.message === 'old') { await notice('هذا ملف قديم محمي بكلمة مرور وغير مدعوم، اطلب حزمة جديدة'); return; }
+    if (e && e.message === 'expired') { await notice('انتهت صلاحية المسار'); return; }
+    if (e && e.message === 'old') { await notice('هذا ملف قديم محمي بكلمة مرور وغير مدعوم، اطلب ملفاً جديداً'); return; }
     await notice('تعذر قراءة الملف');
   }
 }
@@ -1339,7 +1320,8 @@ document.addEventListener('drop', async e => {
       return;
     }
     if (cas) { importPicked(cas); return; }
-    if (zip) await notice('أسقط ملف zip على بطاقة الزيارة');
+    if (zip) { await notice('أسقط ملف zip على بطاقة الزيارة'); return; }
+    if (files[0]) openPickedPackage(files[0]);
   } catch (err) { await notice('تعذر حفظ الملف'); }
 }, true);
 $('#vclose').addEventListener('click', closeViewer);
@@ -1359,7 +1341,7 @@ $('#pkgPick').addEventListener('change', async () => {
   if (f) openPickedPackage(f);
 });
 $('#pkgDel').addEventListener('click', async () => {
-  if (!confirm('حذف الحزمة من جهازي؟')) return;
+  if (!confirm('حذف المسار من جهازي؟')) return;
   stopPkgRemain();
   try { await deleteStoredPackage(); } catch (e) {}
   pkgFiles = new Map();
