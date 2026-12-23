@@ -932,7 +932,7 @@ function paint(list){
     const ch = cur.slice(i, i + 10);
     h += '<a class="btn pri" target="_blank" rel="noopener" href="' + link(ch, i ? cur[i - 1] : null) + '">افتح المسار ' + (i + 1) + ' إلى ' + (i + ch.length) + '</a>';
   }
-  h += '<button id="cp" type="button">نسخ القائمة</button>' + ((shared || packageMode) ? '' : '<button id="pkgSend" type="button" class="pri">إرسال المسار</button>') + '</div><ol>';
+  h += '<button id="cp" type="button">نسخ القائمة</button>' + (packageMode ? '' : '<button id="sh" type="button" class="pri">مشاركة</button>') + '</div><ol>';
   cur.forEach((p, i) => {
     const phones = p.phones && p.phones.length ? p.phones : (p.phone ? [p.phone] : []);
     const k = cc(p) + phones.join(','), d = done[k];
@@ -959,6 +959,27 @@ function render(){
   if (!pts.length) { cur = []; out.innerHTML = '<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>'; return; }
   const m = $('#mode').value;
   paint(m === 'ns' ? [...pts].sort((a, b) => b.lat - a.lat) : m === 'sn' ? [...pts].sort((a, b) => a.lat - b.lat) : shortest(pts));
+}
+function copyUrl(url){
+  const mark = () => { const b = $('#sh'); if (!b) return; b.textContent = 'تم نسخ الرابط'; setTimeout(() => { if ($('#sh')) $('#sh').textContent = 'مشاركة'; }, 1500); };
+  const fb = () => { const x = document.createElement('textarea'); x.value = url; document.body.appendChild(x); x.select(); try { document.execCommand('copy'); } catch (e) {} x.remove(); mark(); };
+  try { navigator.clipboard.writeText(url).then(mark).catch(fb); } catch (e) { fb(); }
+}
+async function shareLink(){
+  if (!cur.length || packageMode) return;
+  const ans = await askForm('مشاركة المسار', '<label>مدة الرابط<select id="dur"><option value="1">ساعة</option><option value="5">5 ساعات</option><option value="24">24 ساعة</option><option value="72">3 أيام</option><option value="0" selected>بدون انتهاء</option></select></label>', 'إنشاء الرابط');
+  if (!ans) return;
+  const hours = +ans.dur || 0;
+  const exp = hours ? Date.now() + hours * 3600000 : null;
+  let payload;
+  try { payload = await encodeRoute(cur, {exp}); }
+  catch (e) { await notice('تعذر إنشاء الرابط'); return; }
+  const url = location.href.split('#')[0] + '#r=' + payload;
+  if (typeof navigator.share === 'function') {
+    try { await navigator.share({url}); return; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  copyUrl(url);
 }
 async function saveZipFor(p, file){
   const key = caseKey(p);
@@ -1151,7 +1172,7 @@ function copyText(){
 }
 out.addEventListener('click', e => {
   if (e.target.id === 'cp') copyText();
-  if (e.target.id === 'pkgSend') sendPackage();
+  if (e.target.id === 'sh') shareLink();
   const fb = e.target.closest && e.target.closest('.filebtn');
   if (fb) {
     if (packageMode) openPkgFile(+fb.dataset.i);
