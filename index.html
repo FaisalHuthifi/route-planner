@@ -111,28 +111,6 @@ const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',
 const digits=s=>s.replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
 let done={};try{done=JSON.parse(LS.get('done')||'{}')}catch(e){}
 let held={};try{held=JSON.parse(LS.get('held')||'{}')}catch(e){}
-let here=null, locating=false, locateTried=false, locateQ=[];
-function locate(done){
-  if (here) { if (done) done(true); return; }
-  if (!navigator.geolocation || (locateTried && !locating)) { if (done) done(false); return; }
-  if (done) locateQ.push(done);
-  if (locating) return;
-  locating = true;
-  navigator.geolocation.getCurrentPosition(pos => {
-    here = {lat: pos.coords.latitude, lng: pos.coords.longitude};
-    locating = false;
-    locateTried = true;
-    const q = locateQ; locateQ = [];
-    refreshRoute();
-    q.forEach(fn => fn(true));
-  }, () => {
-    locating = false;
-    locateTried = true;
-    const q = locateQ; locateQ = [];
-    q.forEach(fn => fn(false));
-  }, {enableHighAccuracy: true, timeout: 10000, maximumAge: 30000});
-}
-
 function normPhone(raw){
   let d=String(raw).replace(/\D/g,'');
   if(d.startsWith('00966'))d=d.slice(5);
@@ -237,11 +215,10 @@ function stopKey(p){
   const phones = p.phones && p.phones.length ? p.phones : (p.phone ? [p.phone] : []);
   return cc(p) + phones.join(',');
 }
-function link(ch,prev,fromHere){
+function link(ch,prev){
   const pts=prev?[prev].concat(ch):ch.slice();
   if(!pts.length)return '';
-  if(fromHere && !prev){
-    if(here)return 'https://www.google.com/maps/dir/'+here.lat.toFixed(6)+','+here.lng.toFixed(6)+'/'+pts.map(cc).join('/');
+  if(!prev){
     let url='https://www.google.com/maps/dir/?api=1&travelmode=driving&destination='+cc(pts[pts.length-1]);
     if(pts.length>1)url+='&waypoints='+pts.slice(0,-1).map(cc).join('|');
     return url;
@@ -979,7 +956,6 @@ function paint(list){
     if (!left.length) h += '<span class="msg">كل المعاملات تمت زيارتها</span>';
     const fromHere = left.length !== cur.length || cur.length !== routeAll.length;
     const step = 10;
-    if (fromHere && left.length && !here && !locateTried) locate();
     for (let i = 0; i < left.length; i += step) {
       const ch = left.slice(i, i + step);
       const pts = ch.map(x => x.p);
@@ -990,7 +966,7 @@ function paint(list){
       const label = !fromHere
         ? ('افتح المسار ' + span)
         : (left.length > step ? ('افتح المسار المتبقي ' + span) : 'افتح المسار المتبقي');
-      h += '<a class="btn pri" target="_blank" rel="noopener" href="' + link(pts, prev, fromHere) + '">' + label + '</a>';
+      h += '<a class="btn pri" target="_blank" rel="noopener" href="' + link(pts, prev) + '">' + label + '</a>';
     }
     h += '<button id="cp" type="button">نسخ القائمة</button>' + (packageMode ? '' : '<button id="sh" type="button" class="pri">مشاركة</button>') + '</div><ol>';
     cur.forEach((p, i) => {
