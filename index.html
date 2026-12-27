@@ -220,9 +220,8 @@ function link(ch,prev,fromHere){
   const pts=prev?[prev].concat(ch):ch.slice();
   if(!pts.length)return '';
   if(fromHere && !prev){
-    let url='https://www.google.com/maps/dir/?api=1&travelmode=driving&destination='+cc(pts[pts.length-1]);
-    if(pts.length>1)url+='&waypoints='+pts.slice(0,-1).map(cc).join('|');
-    return url;
+    if(pts.length<2)return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination='+cc(pts[0]);
+    return 'https://www.google.com/maps/dir/Current+Location/'+pts.map(cc).join('/');
   }
   if(pts.length<2)return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination='+cc(pts[0]);
   return 'https://www.google.com/maps/dir/'+pts.map(cc).join('/');
@@ -956,14 +955,17 @@ function paint(list){
     cur.forEach((p, i) => { if (!done[stopKey(p)]) left.push({p, i}); });
     if (!left.length) h += '<span class="msg">كل المعاملات تمت زيارتها</span>';
     const fromHere = left.length !== cur.length || cur.length !== routeAll.length;
-    const step = fromHere ? 4 : 10;
+    const step = 10;
     for (let i = 0; i < left.length; i += step) {
       const ch = left.slice(i, i + step);
       const pts = ch.map(x => x.p);
       const prev = i ? left[i - 1].p : null;
+      const a = fromHere ? (i + 1) : (ch[0].i + 1);
+      const b = fromHere ? (i + ch.length) : (ch[ch.length - 1].i + 1);
+      const span = a === b ? String(a) : (a + ' إلى ' + b);
       const label = !fromHere
-        ? ('افتح المسار ' + (ch[0].i + 1) + ' إلى ' + (ch[ch.length - 1].i + 1))
-        : (left.length > step ? ('افتح المسار المتبقي ' + (i + 1) + ' إلى ' + (i + ch.length)) : 'افتح المسار المتبقي');
+        ? ('افتح المسار ' + span)
+        : (left.length > step ? ('افتح المسار المتبقي ' + span) : 'افتح المسار المتبقي');
       h += '<a class="btn pri" target="_blank" rel="noopener" href="' + link(pts, prev, fromHere) + '">' + label + '</a>';
     }
     h += '<button id="cp" type="button">نسخ القائمة</button>' + (packageMode ? '' : '<button id="sh" type="button" class="pri">مشاركة</button>') + '</div><ol>';
