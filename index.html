@@ -29,7 +29,11 @@ li{position:relative;padding:0 46px 12px 0}
 li::before{content:"";position:absolute;right:15px;top:30px;bottom:-2px;width:2px;background:var(--line);opacity:.35}
 li:last-child::before{display:none}
 .n{position:absolute;right:0;top:4px;width:32px;height:32px;border-radius:50%;background:var(--ac);color:var(--acx);display:grid;place-items:center;font-weight:700}
-.c{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:10px 14px}
+.c{position:relative;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:10px 14px 10px 40px}
+.del{position:absolute;left:8px;top:8px;width:28px;height:28px;padding:0;border-radius:50%;line-height:1;font-size:18px;color:var(--mu)}
+.held{margin-top:18px}
+.held h2{font-size:16px;margin:0 0 8px}
+.held .c{margin:0 0 8px;opacity:.85}
 li.done .c{background:var(--ok);opacity:.7}
 li.done .t{text-decoration:line-through}
 li.drop .c,.sheet.drop{outline:2px dashed var(--ac);outline-offset:2px}
@@ -106,6 +110,7 @@ const NUM=/^-?\d{1,3}\.\d{3,}$/;
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const digits=s=>s.replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
 let done={};try{done=JSON.parse(LS.get('done')||'{}')}catch(e){}
+let held={};try{held=JSON.parse(LS.get('held')||'{}')}catch(e){}
 
 function normPhone(raw){
   let d=String(raw).replace(/\D/g,'');
@@ -207,12 +212,17 @@ function shortest(pts){
   return best;
 }
 const cc=p=>p.lat.toFixed(6)+','+p.lng.toFixed(6);
+function stopKey(p){
+  const phones = p.phones && p.phones.length ? p.phones : (p.phone ? [p.phone] : []);
+  return cc(p) + phones.join(',');
+}
 function link(ch,prev){
   const pts=prev?[prev].concat(ch):ch.slice();
+  if(!pts.length)return '';
   if(pts.length<2)return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination='+cc(pts[0]);
   return 'https://www.google.com/maps/dir/'+pts.map(cc).join('/');
 }
-let cur=[],shared=false,packageMode=false,hashGen=0,formResolve=null,pendingIndex=-1,panelIndex=-1,remainTimer=0,pkgTimer=0,openZip=null;
+let cur=[],routeAll=[],shared=false,packageMode=false,hashGen=0,formResolve=null,pendingIndex=-1,panelIndex=-1,remainTimer=0,pkgTimer=0,openZip=null;
 let viewSrc=[],viewOrder='orig';
 let pkgFiles=new Map();
 const zipKeys=new Set();
@@ -922,41 +932,75 @@ function showView(stops){
   viewSrc = stops.slice();
   paint(orderedCopy(viewSrc, viewOrder));
 }
+function refreshRoute(){
+  if (shared || packageMode) paint(routeAll);
+  else render();
+}
 function paint(list){
-  cur = list;
-  if (!cur.length) { out.innerHTML = '<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>'; return; }
+  routeAll = list.slice();
+  const kept = [];
+  cur = [];
+  routeAll.forEach(p => { if (held[stopKey(p)]) kept.push(p); else cur.push(p); });
+  if (!routeAll.length) { out.innerHTML = '<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>'; return; }
   const opt = (v, label) => '<option value="' + v + '"' + (viewOrder === v ? ' selected' : '') + '>' + label + '</option>';
   let h = (shared || packageMode) ? '<div class="row"><select id="viewMode" aria-label="ترتيب المسار">' + opt('orig', 'ترتيب المرسل') + opt('sh', 'أقصر مسار') + opt('ns', 'من الشمال للجنوب') + opt('sn', 'من الجنوب للشمال') + '</select></div>' : '';
-  h += '<div class="sum">' + cur.length + ' معاملة، حوالي ' + Math.round(len(cur)) + ' كم بين النقاط</div><div class="routes">';
-  for (let i = 0; i < cur.length; i += 10) {
-    const ch = cur.slice(i, i + 10);
-    h += '<a class="btn pri" target="_blank" rel="noopener" href="' + link(ch, i ? cur[i - 1] : null) + '">افتح المسار ' + (i + 1) + ' إلى ' + (i + ch.length) + '</a>';
+  if (!cur.length) h += '<div class="msg">ما بقيت معاملات في المسار</div>';
+  else {
+    h += '<div class="sum">' + cur.length + ' معاملة، حوالي ' + Math.round(len(cur)) + ' كم بين النقاط</div><div class="routes">';
+    const left = [];
+    cur.forEach((p, i) => { if (!done[stopKey(p)]) left.push({p, i}); });
+    if (!left.length) h += '<span class="msg">كل المعاملات تمت زيارتها</span>';
+    for (let i = 0; i < left.length; i += 10) {
+      const ch = left.slice(i, i + 10);
+      const pts = ch.map(x => x.p);
+      const prev = i ? left[i - 1].p : null;
+      const label = left.length === cur.length
+        ? ('افتح المسار ' + (ch[0].i + 1) + ' إلى ' + (ch[ch.length - 1].i + 1))
+        : (left.length > 10 ? ('افتح المسار المتبقي ' + (i + 1) + ' إلى ' + (i + ch.length)) : 'افتح المسار المتبقي');
+      h += '<a class="btn pri" target="_blank" rel="noopener" href="' + link(pts, prev) + '">' + label + '</a>';
+    }
+    h += '<button id="cp" type="button">نسخ القائمة</button>' + (packageMode ? '' : '<button id="sh" type="button" class="pri">مشاركة</button>') + '</div><ol>';
+    cur.forEach((p, i) => {
+      const phones = p.phones && p.phones.length ? p.phones : (p.phone ? [p.phone] : []);
+      const k = stopKey(p), d = done[k];
+      const phoneHtml = phones.map(ph => '<a href="tel:' + ph + '" dir="ltr">' + ph + '</a>').join(' · ');
+      let meta = esc(p.hood);
+      if (phoneHtml) meta += (meta ? ' · ' : '') + phoneHtml;
+      const hasFile = packageMode ? !!p.pkgKey : zipKeys.has(caseKey(p));
+      h += '<li class="' + (d ? 'done' : '') + '"><span class="n">' + (i + 1) + '</span><div class="c"><button type="button" class="del" data-del="' + esc(k) + '" aria-label="حذف">×</button><div class="t">' + esc(p.title) + '</div>'
+        + (p.person ? '<div class="m">' + esc(p.person) + '</div>' : '')
+        + (meta ? '<div class="m">' + meta + '</div>' : '')
+        + p.notes.map(n => '<span class="tag">' + esc(n) + '</span>').join('')
+        + (hasFile ? '<span class="tag">مرفقات</span>' : '')
+        + '<div class="act"><a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=' + cc(p) + '">الموقع</a>'
+        + (packageMode && !hasFile ? '' : '<button type="button" class="btn filebtn" data-i="' + i + '">ملف</button>')
+        + '<label><input type="checkbox" data-k="' + esc(k) + '"' + (d ? ' checked' : '') + '> تمت الزيارة</label></div></div></li>';
+    });
+    h += '</ol>';
   }
-  h += '<button id="cp" type="button">نسخ القائمة</button>' + (packageMode ? '' : '<button id="sh" type="button" class="pri">مشاركة</button>') + '</div><ol>';
-  cur.forEach((p, i) => {
-    const phones = p.phones && p.phones.length ? p.phones : (p.phone ? [p.phone] : []);
-    const k = cc(p) + phones.join(','), d = done[k];
-    const phoneHtml = phones.map(ph => '<a href="tel:' + ph + '" dir="ltr">' + ph + '</a>').join(' · ');
-    let meta = esc(p.hood);
-    if (phoneHtml) meta += (meta ? ' · ' : '') + phoneHtml;
-    const hasFile = packageMode ? !!p.pkgKey : zipKeys.has(caseKey(p));
-    h += '<li class="' + (d ? 'done' : '') + '"><span class="n">' + (i + 1) + '</span><div class="c"><div class="t">' + esc(p.title) + '</div>'
-      + (p.person ? '<div class="m">' + esc(p.person) + '</div>' : '')
-      + (meta ? '<div class="m">' + meta + '</div>' : '')
-      + p.notes.map(n => '<span class="tag">' + esc(n) + '</span>').join('')
-      + (hasFile ? '<span class="tag">مرفقات</span>' : '')
-      + '<div class="act"><a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=' + cc(p) + '">الموقع</a>'
-      + (packageMode && !hasFile ? '' : '<button type="button" class="btn filebtn" data-i="' + i + '">ملف</button>')
-      + '<label><input type="checkbox" data-k="' + esc(k) + '"' + (d ? ' checked' : '') + '> تمت الزيارة</label></div></div></li>';
-  });
-  out.innerHTML = h + '</ol>';
+  if (kept.length) {
+    h += '<div class="held"><h2>محذوفة</h2><p class="m">محفوظة عند الحاجة، وليست ضمن الزيارات.</p>';
+    kept.forEach(p => {
+      const phones = p.phones && p.phones.length ? p.phones : (p.phone ? [p.phone] : []);
+      const k = stopKey(p);
+      const phoneHtml = phones.map(ph => '<a href="tel:' + ph + '" dir="ltr">' + ph + '</a>').join(' · ');
+      let meta = esc(p.hood);
+      if (phoneHtml) meta += (meta ? ' · ' : '') + phoneHtml;
+      h += '<div class="c"><div class="t">' + esc(p.title) + '</div>'
+        + (p.person ? '<div class="m">' + esc(p.person) + '</div>' : '')
+        + (meta ? '<div class="m">' + meta + '</div>' : '')
+        + '<div class="act"><button type="button" class="btn" data-back="' + esc(k) + '">إرجاع للمسار</button></div></div>';
+    });
+    h += '</div>';
+  }
+  out.innerHTML = h;
 }
 function render(){
   if (shared || packageMode) return;
   LS.set('txt', ta.value);
   let pts = parse(ta.value);
   if ($('#skip').checked) pts = pts.filter(p => !p.notes.length);
-  if (!pts.length) { cur = []; out.innerHTML = '<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>'; return; }
+  if (!pts.length) { cur = []; routeAll = []; out.innerHTML = '<div class="msg">ما لقيت معاملات بعد. تأكد أن كل معاملة فيها خط العرض وخط الطول في سطرين متتاليين.</div>'; return; }
   const m = $('#mode').value;
   paint(m === 'ns' ? [...pts].sort((a, b) => b.lat - a.lat) : m === 'sn' ? [...pts].sort((a, b) => a.lat - b.lat) : shortest(pts));
 }
@@ -1012,7 +1056,7 @@ async function openCasePanel(i){
     try { await dbDel(key); } catch (e) {}
     zipKeys.delete(key);
     closeSheet();
-    if (shared) paint(cur); else render();
+    refreshRoute();
     await notice('انتهت صلاحية الملف');
     return;
   }
@@ -1049,7 +1093,7 @@ async function openCasePanel(i){
         await persistStore();
       } catch (e) {}
       closeSheet();
-      if (shared) paint(cur); else render();
+      refreshRoute();
     });
   }
   addBtn('إرسال للزائر', () => { closeSheet(); sendCase(p); });
@@ -1113,11 +1157,11 @@ async function importCasePayload(text){
   try {
     await importCaseText(text);
     await notice('تم حفظ الملف على هذا الجهاز');
-    if (shared) paint(cur); else render();
+    refreshRoute();
   } catch (e) {
     if (e && e.message === 'expired') {
       await notice('انتهت صلاحية الملف');
-      if (shared) paint(cur); else render();
+      refreshRoute();
       return;
     }
     if (e && e.message === 'old') { await notice('هذا ملف قديم وغير مدعوم، اطلب ملفاً جديداً'); return; }
@@ -1173,6 +1217,20 @@ function copyText(){
 out.addEventListener('click', e => {
   if (e.target.id === 'cp') copyText();
   if (e.target.id === 'sh') shareLink();
+  const del = e.target.closest && e.target.closest('[data-del]');
+  if (del) {
+    held[del.getAttribute('data-del')] = 1;
+    LS.set('held', JSON.stringify(held));
+    paint(routeAll);
+    return;
+  }
+  const back = e.target.closest && e.target.closest('[data-back]');
+  if (back) {
+    delete held[back.getAttribute('data-back')];
+    LS.set('held', JSON.stringify(held));
+    paint(routeAll);
+    return;
+  }
   const fb = e.target.closest && e.target.closest('.filebtn');
   if (fb) {
     if (packageMode) openPkgFile(+fb.dataset.i);
@@ -1189,12 +1247,12 @@ out.addEventListener('change', e => {
   if (!k) return;
   if (e.target.checked) done[k] = 1; else delete done[k];
   LS.set('done', JSON.stringify(done));
-  e.target.closest('li').classList.toggle('done', e.target.checked);
+  paint(routeAll);
 });
 ta.addEventListener('input', render);
 $('#mode').addEventListener('change', render);
 $('#skip').addEventListener('change', render);
-$('#clr').addEventListener('click', () => { ta.value = ''; done = {}; LS.set('done', '{}'); render(); ta.focus(); });
+$('#clr').addEventListener('click', () => { ta.value = ''; done = {}; held = {}; LS.set('done', '{}'); LS.set('held', '{}'); render(); ta.focus(); });
 $('#fresh').addEventListener('click', () => { clearHash(); stopRemain(); setShared(false); render(); ta.focus(); });
 $('#imp').addEventListener('click', () => { $('#casePick').click(); });
 $('#casePick').addEventListener('change', async () => {
@@ -1210,7 +1268,7 @@ $('#zipPick').addEventListener('change', async () => {
   if (!f || i < 0 || !cur[i]) return;
   try { await saveZipFor(cur[i], f); }
   catch (e) { await notice('تعذر حفظ الملف'); return; }
-  if (shared) paint(cur); else render();
+  refreshRoute();
   openCasePanel(i);
 });
 function setPackageMode(on){
@@ -1375,7 +1433,7 @@ document.addEventListener('drop', async e => {
   try {
     if (zip && i >= 0 && cur[i]) {
       await saveZipFor(cur[i], zip);
-      if (shared) paint(cur); else render();
+      refreshRoute();
       openCasePanel(i);
       return;
     }
